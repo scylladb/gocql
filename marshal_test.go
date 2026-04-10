@@ -1753,6 +1753,11 @@ func TestUnmarshalMapFastPath_OversizedCount_RejectedBeforeAlloc(t *testing.T) {
 type namedStrStrMap map[string]string
 type namedStrI64Map map[string]int64
 type namedI64I64Map map[int64]int64
+type namedStrBytesMap map[string][]byte
+type namedStrF64Map map[string]float64
+type namedStrBoolMap map[string]bool
+type namedI64StrMap map[int64]string
+type namedStrI32Map map[string]int32
 
 // TestUnmarshalMapFastVsReflect is a differential test: for the same wire
 // bytes it unmarshals via the fast path (concrete map type) and via the
@@ -1925,6 +1930,73 @@ func TestUnmarshalMapFastVsReflect(t *testing.T) {
 			t.Fatalf("error disagreement: fast=%v reflect=%v", errFast, errSlow)
 		}
 	})
+
+	// The remaining fast-path map types, each with null, empty and wrong-length
+	// entries. DeepEqual keeps nil and empty []byte values apart.
+	mapInfo := func(key, elem Type) CollectionType {
+		return CollectionType{
+			NativeType: NativeType{proto: protoVersion4, typ: TypeMap},
+			Key:        NativeType{proto: protoVersion4, typ: key},
+			Elem:       NativeType{proto: protoVersion4, typ: elem},
+		}
+	}
+	entries := func(kvs ...[]byte) []byte {
+		data := count(len(kvs) / 2)
+		for _, b := range kvs {
+			if b == nil {
+				data = append(data, nullPrefix...)
+			} else {
+				data = append(data, withLen(b)...)
+			}
+		}
+		return data
+	}
+	f64 := binary.BigEndian.AppendUint64(nil, math.Float64bits(1.5))
+	for _, tc := range []struct {
+		name       string
+		info       CollectionType
+		data       []byte
+		fast, slow any
+	}{
+		{"string/blob", mapInfo(TypeVarchar, TypeBlob), entries([]byte("a"), nil, []byte("b"), []byte{}, []byte("c"), []byte("xy")),
+			new(map[string][]byte), new(namedStrBytesMap)},
+		{"string/double", mapInfo(TypeVarchar, TypeDouble), entries([]byte("a"), nil, []byte("b"), []byte{}, []byte("c"), f64),
+			new(map[string]float64), new(namedStrF64Map)},
+		{"string/double wrong length", mapInfo(TypeVarchar, TypeDouble), entries([]byte("a"), []byte{1, 2, 3, 4}),
+			new(map[string]float64), new(namedStrF64Map)},
+		{"string/boolean", mapInfo(TypeVarchar, TypeBoolean), entries([]byte("a"), nil, []byte("b"), []byte{}, []byte("c"), []byte{1}),
+			new(map[string]bool), new(namedStrBoolMap)},
+		{"string/boolean wrong length", mapInfo(TypeVarchar, TypeBoolean), entries([]byte("a"), []byte{1, 0}),
+			new(map[string]bool), new(namedStrBoolMap)},
+		{"bigint/string", mapInfo(TypeBigInt, TypeVarchar), entries(int64Bytes(1), nil, int64Bytes(2), []byte{}, int64Bytes(3), []byte("x")),
+			new(map[int64]string), new(namedI64StrMap)},
+		{"bigint/string wrong key length", mapInfo(TypeBigInt, TypeVarchar), entries([]byte{1, 2}, []byte("x")),
+			new(map[int64]string), new(namedI64StrMap)},
+		{"string/int", mapInfo(TypeVarchar, TypeInt), entries([]byte("a"), nil, []byte("b"), []byte{}, []byte("c"), []byte{0, 0, 0, 7}),
+			new(map[string]int32), new(namedStrI32Map)},
+		{"string/int wrong length", mapInfo(TypeVarchar, TypeInt), entries([]byte("a"), []byte{1, 2, 3}),
+			new(map[string]int32), new(namedStrI32Map)},
+		{"string/counter null and empty", mapInfo(TypeVarchar, TypeCounter), entries([]byte("a"), nil, []byte("b"), []byte{}, []byte("c"), int64Bytes(9)),
+			new(map[string]int64), new(namedStrI64Map)},
+		{"string/counter wrong length", mapInfo(TypeVarchar, TypeCounter), entries([]byte("a"), []byte{0, 0, 0, 1}),
+			new(map[string]int64), new(namedStrI64Map)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			errFast := unmarshalMap(tc.info, tc.data, tc.fast)
+			errSlow := unmarshalMap(tc.info, tc.data, tc.slow)
+			if (errFast == nil) != (errSlow == nil) {
+				t.Fatalf("error disagreement: fast=%v reflect=%v", errFast, errSlow)
+			}
+			if errFast != nil {
+				return // the destination is unspecified after an error
+			}
+			fast := reflect.ValueOf(tc.fast).Elem()
+			slow := reflect.ValueOf(tc.slow).Elem().Convert(fast.Type())
+			if !reflect.DeepEqual(fast.Interface(), slow.Interface()) {
+				t.Fatalf("fast=%#v reflect=%#v differ", fast.Interface(), slow.Interface())
+			}
+		})
+	}
 }
 
 func BenchmarkUnmarshalMapStringString(b *testing.B) {
