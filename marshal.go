@@ -34,6 +34,7 @@ import (
 	"math/bits"
 	"reflect"
 	"runtime"
+	"sync"
 	"time"
 	"unsafe"
 
@@ -69,6 +70,67 @@ var (
 var (
 	ErrorUDTUnavailable = errors.New("UDT are not available on protocols less than 3, please update config")
 )
+
+// marshalBufPool is a sync.Pool of *bytes.Buffer used by collection and vector
+// marshal functions to avoid allocating a new Buffer on every call.
+//
+// Lifecycle: marshalList/marshalMap/marshalVector call getMarshalBuf to get a
+// pooled buffer, write the serialized data into it, then call finishMarshalBuf
+// which returns the data as a []byte that never aliases pooled storage (see
+// finishMarshalBuf for the small-copy / large-transfer split).
+var marshalBufPool = sync.Pool{
+	New: func() interface{} {
+		return &bytes.Buffer{}
+	},
+}
+
+// marshalBufMaxCap is the maximum capacity of a buffer that will be returned
+// to the pool. Buffers larger than this are left for GC to avoid holding
+// excessive memory in the pool from occasional large payloads.
+const marshalBufMaxCap = 64 * 1024 // 64 KiB
+
+// getMarshalBuf returns a *bytes.Buffer from the pool, reset and optionally
+// pre-grown to the given size hint. If sizeHint <= 0, no pre-grow is done.
+func getMarshalBuf(sizeHint int) *bytes.Buffer {
+	buf := marshalBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	if sizeHint > 0 {
+		buf.Grow(sizeHint)
+	}
+	return buf
+}
+
+// putMarshalBuf returns a *bytes.Buffer to the pool. Buffers whose capacity
+// exceeds marshalBufMaxCap are discarded to prevent the pool from holding
+// oversized allocations.
+func putMarshalBuf(buf *bytes.Buffer) {
+	if buf == nil {
+		return
+	}
+	if buf.Cap() > marshalBufMaxCap {
+		return // let GC collect oversized buffers
+	}
+	marshalBufPool.Put(buf)
+}
+
+// finishMarshalBuf returns the completed bytes of buf and releases buf.
+//
+// If buf's capacity is at most marshalBufMaxCap, the bytes are copied into a
+// right-sized slice and buf goes back to the pool, so the result never aliases
+// pooled storage. If the capacity is larger, buf would be dropped by
+// putMarshalBuf anyway, so its backing storage is handed to the caller as-is
+// (no second copy) and is never pooled or reused. The split is on capacity, not
+// length, so a short output in an oversized buffer is also transferred.
+func finishMarshalBuf(buf *bytes.Buffer) []byte {
+	if buf.Cap() > marshalBufMaxCap {
+		b := buf.Bytes()
+		return b[:len(b):len(b)]
+	}
+	result := make([]byte, buf.Len())
+	copy(result, buf.Bytes())
+	putMarshalBuf(buf)
+	return result
+}
 
 // Marshaler is an interface for custom unmarshaler.
 // Each value of the 'CQL binary protocol' consist of <value_len> and <value_data>.
@@ -730,9 +792,19 @@ func unmarshalDuration(data []byte, value any) error {
 	return nil
 }
 
-func writeCollectionSize(n int, buf *bytes.Buffer) error {
+// checkCollectionSize rejects counts the wire format cannot carry. Callers that
+// presize a buffer from the count must run it first, so an oversized count fails
+// before any allocation.
+func checkCollectionSize(n int) error {
 	if n > math.MaxInt32 {
 		return marshalErrorf("marshal: collection too large")
+	}
+	return nil
+}
+
+func writeCollectionSize(n int, buf *bytes.Buffer) error {
+	if err := checkCollectionSize(n); err != nil {
+		return err
 	}
 
 	tmp := [4]byte{byte(n >> 24), byte(n >> 16), byte(n >> 8), byte(n)}
@@ -757,16 +829,26 @@ func marshalList(info CollectionType, value any) ([]byte, error) {
 
 	switch k {
 	case reflect.Slice, reflect.Array:
-		buf := &bytes.Buffer{}
 		n := rv.Len()
+		if err := checkCollectionSize(n); err != nil {
+			return nil, err
+		}
+
+		sizeHint := 4
+		if elemSize := fixedElemSize(info.Elem); elemSize > 0 {
+			sizeHint += n * (4 + elemSize)
+		}
+		buf := getMarshalBuf(sizeHint)
 
 		if err := writeCollectionSize(n, buf); err != nil {
+			putMarshalBuf(buf)
 			return nil, err
 		}
 
 		for i := 0; i < n; i++ {
 			item, err := Marshal(info.Elem, rv.Index(i).Interface())
 			if err != nil {
+				putMarshalBuf(buf)
 				return nil, err
 			}
 			itemLen := len(item)
@@ -775,11 +857,12 @@ func marshalList(info CollectionType, value any) ([]byte, error) {
 				itemLen = -1
 			}
 			if err := writeCollectionSize(itemLen, buf); err != nil {
+				putMarshalBuf(buf)
 				return nil, err
 			}
 			buf.Write(item)
 		}
-		return buf.Bytes(), nil
+		return finishMarshalBuf(buf), nil
 	case reflect.Map:
 		elem := t.Elem()
 		if elem.Kind() == reflect.Struct && elem.NumField() == 0 {
@@ -931,19 +1014,24 @@ func marshalVector(info VectorType, value any) ([]byte, error) {
 		if n != info.Dimensions {
 			return nil, marshalErrorf("expected vector with %d dimensions, received %d", info.Dimensions, n)
 		}
+		if n == 0 {
+			return nil, nil
+		}
 
 		isLengthType := isVectorVariableLengthType(info.SubType)
-		buf := &bytes.Buffer{}
+		sizeHint := 0
 		if !isLengthType {
-			if elemSize := vectorFixedElemSize(info.SubType); elemSize > 0 {
+			if elemSize := fixedElemSize(info.SubType); elemSize > 0 {
 				if needed := int64(n) * int64(elemSize); needed > 0 && needed <= math.MaxInt32 {
-					buf.Grow(int(needed))
+					sizeHint = int(needed)
 				}
 			}
 		}
+		buf := getMarshalBuf(sizeHint)
 		for i := 0; i < n; i++ {
 			item, err := Marshal(info.SubType, rv.Index(i).Interface())
 			if err != nil {
+				putMarshalBuf(buf)
 				return nil, err
 			}
 			if isLengthType {
@@ -951,7 +1039,7 @@ func marshalVector(info VectorType, value any) ([]byte, error) {
 			}
 			buf.Write(item)
 		}
-		return buf.Bytes(), nil
+		return finishMarshalBuf(buf), nil
 	}
 	return nil, marshalErrorf("can not marshal %T into %s. Accepted types: slice, array.", value, info)
 }
@@ -1147,11 +1235,17 @@ func unmarshalVector(info VectorType, data []byte, value any) error {
 // vector has no fixed size of its own, so without the recursion the caller's bound
 // falls back to one byte per element for the types whose real minimum is largest.
 func vectorElemMinSize(elemType TypeInfo) int {
-	if fixed := vectorFixedElemSize(elemType); fixed > 0 {
-		return fixed
+	// A type that carries a vint length prefix in a vector can be empty on the wire
+	// even when it has a fixed size elsewhere (date, time, counter), so only types
+	// without the prefix have a fixed minimum.
+	variable := isVectorVariableLengthType(elemType)
+	if !variable {
+		if fixed := fixedElemSize(elemType); fixed > 0 {
+			return fixed
+		}
 	}
 	size := int64(0)
-	if isVectorVariableLengthType(elemType) {
+	if variable {
 		size = 1 // the vint length of an empty element
 	}
 	// Dimensions is the peer's number at every level, so saturate rather than wrap.
@@ -1168,13 +1262,17 @@ func vectorElemMinSize(elemType TypeInfo) int {
 	return int(size)
 }
 
-func vectorFixedElemSize(elemType TypeInfo) int {
+// fixedElemSize returns the wire-format byte size for fixed-length CQL types.
+// Returns 0 for variable-length or unknown types.
+// Note: TypeBoolean (1B), TypeTinyInt (1B) and TypeSmallInt (2B) are left out
+// because the pre-sizing benefit for such small types is negligible. That is
+// independent of their wire classification: Boolean is fixed-length in a vector
+// (see isVectorVariableLengthType), while TinyInt and SmallInt are variable-length.
+func fixedElemSize(elemType TypeInfo) int {
 	switch elemType.Type() {
-	case TypeBoolean:
-		return 1
-	case TypeInt, TypeFloat:
+	case TypeInt, TypeFloat, TypeDate:
 		return 4
-	case TypeBigInt, TypeDouble, TypeTimestamp:
+	case TypeBigInt, TypeDouble, TypeTimestamp, TypeCounter, TypeTime:
 		return 8
 	case TypeUUID, TypeTimeUUID:
 		return 16
@@ -1280,10 +1378,21 @@ func marshalMap(info CollectionType, value any) ([]byte, error) {
 		return nil, nil
 	}
 
-	buf := &bytes.Buffer{}
 	n := rv.Len()
+	if err := checkCollectionSize(n); err != nil {
+		return nil, err
+	}
+
+	sizeHint := 4
+	keySize := fixedElemSize(info.Key)
+	valSize := fixedElemSize(info.Elem)
+	if keySize > 0 && valSize > 0 {
+		sizeHint += n * (4 + keySize + 4 + valSize)
+	}
+	buf := getMarshalBuf(sizeHint)
 
 	if err := writeCollectionSize(n, buf); err != nil {
+		putMarshalBuf(buf)
 		return nil, err
 	}
 
@@ -1291,6 +1400,7 @@ func marshalMap(info CollectionType, value any) ([]byte, error) {
 	for _, key := range keys {
 		item, err := Marshal(info.Key, key.Interface())
 		if err != nil {
+			putMarshalBuf(buf)
 			return nil, err
 		}
 		itemLen := len(item)
@@ -1299,12 +1409,14 @@ func marshalMap(info CollectionType, value any) ([]byte, error) {
 			itemLen = -1
 		}
 		if err := writeCollectionSize(itemLen, buf); err != nil {
+			putMarshalBuf(buf)
 			return nil, err
 		}
 		buf.Write(item)
 
 		item, err = Marshal(info.Elem, rv.MapIndex(key).Interface())
 		if err != nil {
+			putMarshalBuf(buf)
 			return nil, err
 		}
 		itemLen = len(item)
@@ -1313,11 +1425,12 @@ func marshalMap(info CollectionType, value any) ([]byte, error) {
 			itemLen = -1
 		}
 		if err := writeCollectionSize(itemLen, buf); err != nil {
+			putMarshalBuf(buf)
 			return nil, err
 		}
 		buf.Write(item)
 	}
-	return buf.Bytes(), nil
+	return finishMarshalBuf(buf), nil
 }
 
 // readMapHeader reads a map's element count, bounded by len(rest)/8 (each
