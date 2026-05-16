@@ -38,6 +38,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"gopkg.in/inf.v0"
 )
@@ -2326,5 +2327,868 @@ func TestUnmarshalMapFastPath_DiagnosticsMatchGeneric(t *testing.T) {
 		if !errors.As(err, &ue) || ue.Cause() == nil {
 			t.Fatalf("want UnmarshalError with non-nil cause, got %#v", err)
 		}
+	})
+}
+
+func buildTimestampBytes(msec int64) []byte {
+	b := make([]byte, 8)
+	binary.BigEndian.PutUint64(b, uint64(msec))
+	return b
+}
+
+func buildDateBytes(daysSinceEpoch int32) []byte {
+	b := make([]byte, 4)
+	binary.BigEndian.PutUint32(b, uint32(int64(daysSinceEpoch)+(1<<31)))
+	return b
+}
+
+func TestUnmarshalListFastPath(t *testing.T) {
+	t.Parallel()
+
+	// Test []string with TypeVarchar
+	t.Run("string", func(t *testing.T) {
+		info := CollectionType{
+			NativeType: NativeType{proto: protoVersion4, typ: TypeList},
+			Elem:       NativeType{proto: protoVersion4, typ: TypeVarchar},
+		}
+		data := buildCQLList([]byte("hello"), []byte("world"), []byte(""))
+		var dst []string
+		if err := unmarshalList(info, data, &dst); err != nil {
+			t.Fatal(err)
+		}
+		if len(dst) != 3 || dst[0] != "hello" || dst[1] != "world" || dst[2] != "" {
+			t.Fatalf("got %v", dst)
+		}
+	})
+
+	// Test []int64 with TypeBigInt
+	t.Run("int64", func(t *testing.T) {
+		info := CollectionType{
+			NativeType: NativeType{proto: protoVersion4, typ: TypeList},
+			Elem:       NativeType{proto: protoVersion4, typ: TypeBigInt},
+		}
+		data := buildCQLList(
+			[]byte{0, 0, 0, 0, 0, 0, 0, 42},
+			[]byte{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFE},
+		)
+		var dst []int64
+		if err := unmarshalList(info, data, &dst); err != nil {
+			t.Fatal(err)
+		}
+		if len(dst) != 2 || dst[0] != 42 || dst[1] != -2 {
+			t.Fatalf("got %v", dst)
+		}
+	})
+
+	// Test []int32 with TypeInt
+	t.Run("int32", func(t *testing.T) {
+		info := CollectionType{
+			NativeType: NativeType{proto: protoVersion4, typ: TypeList},
+			Elem:       NativeType{proto: protoVersion4, typ: TypeInt},
+		}
+		data := buildCQLList([]byte{0, 0, 0, 7}, []byte{0xFF, 0xFF, 0xFF, 0xFF})
+		var dst []int32
+		if err := unmarshalList(info, data, &dst); err != nil {
+			t.Fatal(err)
+		}
+		if len(dst) != 2 || dst[0] != 7 || dst[1] != -1 {
+			t.Fatalf("got %v", dst)
+		}
+	})
+
+	// Test []float64 with TypeDouble
+	t.Run("float64", func(t *testing.T) {
+		info := CollectionType{
+			NativeType: NativeType{proto: protoVersion4, typ: TypeList},
+			Elem:       NativeType{proto: protoVersion4, typ: TypeDouble},
+		}
+		b := make([]byte, 8)
+		binary.BigEndian.PutUint64(b, math.Float64bits(3.14))
+		data := buildCQLList(b)
+		var dst []float64
+		if err := unmarshalList(info, data, &dst); err != nil {
+			t.Fatal(err)
+		}
+		if len(dst) != 1 || dst[0] != 3.14 {
+			t.Fatalf("got %v", dst)
+		}
+	})
+
+	// Test []bool with TypeBoolean
+	t.Run("bool", func(t *testing.T) {
+		info := CollectionType{
+			NativeType: NativeType{proto: protoVersion4, typ: TypeList},
+			Elem:       NativeType{proto: protoVersion4, typ: TypeBoolean},
+		}
+		data := buildCQLList([]byte{1}, []byte{0})
+		var dst []bool
+		if err := unmarshalList(info, data, &dst); err != nil {
+			t.Fatal(err)
+		}
+		if len(dst) != 2 || dst[0] != true || dst[1] != false {
+			t.Fatalf("got %v", dst)
+		}
+	})
+
+	// Test nil data
+	t.Run("nil_data", func(t *testing.T) {
+		info := CollectionType{
+			NativeType: NativeType{proto: protoVersion4, typ: TypeList},
+			Elem:       NativeType{proto: protoVersion4, typ: TypeVarchar},
+		}
+		var dst []string
+		dst = []string{"existing"}
+		if err := unmarshalList(info, nil, &dst); err != nil {
+			t.Fatal(err)
+		}
+		if dst != nil {
+			t.Fatalf("expected nil, got %v", dst)
+		}
+	})
+
+	// Test []int16 with TypeSmallInt
+	t.Run("int16", func(t *testing.T) {
+		info := CollectionType{
+			NativeType: NativeType{proto: protoVersion4, typ: TypeList},
+			Elem:       NativeType{proto: protoVersion4, typ: TypeSmallInt},
+		}
+		data := buildCQLList([]byte{0, 42}, []byte{0xFF, 0xFE})
+		var dst []int16
+		if err := unmarshalList(info, data, &dst); err != nil {
+			t.Fatal(err)
+		}
+		if len(dst) != 2 || dst[0] != 42 || dst[1] != -2 {
+			t.Fatalf("got %v", dst)
+		}
+	})
+
+	// Test []time.Time with TypeTimestamp
+	t.Run("time_timestamp", func(t *testing.T) {
+		info := CollectionType{
+			NativeType: NativeType{proto: protoVersion4, typ: TypeList},
+			Elem:       NativeType{proto: protoVersion4, typ: TypeTimestamp},
+		}
+		var tv int64 = 1700000000000
+		b := buildTimestampBytes(tv)
+		data := buildCQLListWithNulls(b, nil)
+		var dst []time.Time
+		if err := unmarshalList(info, data, &dst); err != nil {
+			t.Fatal(err)
+		}
+		if len(dst) != 2 {
+			t.Fatalf("got len %d", len(dst))
+		}
+		expected := time.UnixMilli(tv).UTC()
+		if !dst[0].Equal(expected) {
+			t.Fatalf("expected %v, got %v", expected, dst[0])
+		}
+		if !dst[1].IsZero() {
+			t.Fatalf("expected zero time for null element, got %v", dst[1])
+		}
+	})
+
+	// Test []time.Time with TypeDate
+	t.Run("time_date", func(t *testing.T) {
+		info := CollectionType{
+			NativeType: NativeType{proto: protoVersion4, typ: TypeList},
+			Elem:       NativeType{proto: protoVersion4, typ: TypeDate},
+		}
+		data := buildCQLList(buildDateBytes(19676))
+		var dst []time.Time
+		if err := unmarshalList(info, data, &dst); err != nil {
+			t.Fatal(err)
+		}
+		if len(dst) != 1 {
+			t.Fatalf("got len %d", len(dst))
+		}
+		expected := time.UnixMilli(int64(19676) * 86400000).UTC()
+		if !dst[0].Equal(expected) {
+			t.Fatalf("expected %v, got %v", expected, dst[0])
+		}
+	})
+
+	// Test []UUID with TypeUUID
+	t.Run("uuid", func(t *testing.T) {
+		info := CollectionType{
+			NativeType: NativeType{proto: protoVersion4, typ: TypeList},
+			Elem:       NativeType{proto: protoVersion4, typ: TypeUUID},
+		}
+		u := MustRandomUUID()
+		data := buildCQLListWithNulls(u[:], nil, make([]byte, 16), []byte{})
+		var dst []UUID
+		if err := unmarshalList(info, data, &dst); err != nil {
+			t.Fatal(err)
+		}
+		if len(dst) != 4 {
+			t.Fatalf("got len %d", len(dst))
+		}
+		if dst[0] != u {
+			t.Fatalf("expected %v, got %v", u, dst[0])
+		}
+		if dst[1] != (UUID{}) {
+			t.Fatalf("expected zero UUID for null element, got %v", dst[1])
+		}
+		if dst[2] != (UUID{}) {
+			t.Fatalf("expected zero UUID for a present, all-zero 16-byte element, got %v", dst[2])
+		}
+		if dst[3] != (UUID{}) {
+			t.Fatalf("expected zero UUID for a true zero-length element, got %v", dst[3])
+		}
+	})
+
+	// Test []UUID with TypeTimeUUID
+	t.Run("timeuuid", func(t *testing.T) {
+		info := CollectionType{
+			NativeType: NativeType{proto: protoVersion4, typ: TypeList},
+			Elem:       NativeType{proto: protoVersion4, typ: TypeTimeUUID},
+		}
+		u := MustRandomUUID()
+		data := buildCQLList(u[:])
+		var dst []UUID
+		if err := unmarshalList(info, data, &dst); err != nil {
+			t.Fatal(err)
+		}
+		if len(dst) != 1 || dst[0] != u {
+			t.Fatalf("got %v", dst)
+		}
+	})
+
+	// A malformed frame advertising a huge element count must be rejected by
+	// the size guard before the fast path allocates a slice of that size.
+	// Asserting the specific "invalid size" message ensures the guard path is
+	// exercised rather than the later per-element EOF check (which would only
+	// fire after a multi-GB allocation).
+	t.Run("rejects bogus huge count", func(t *testing.T) {
+		info := CollectionType{
+			NativeType: NativeType{proto: protoVersion4, typ: TypeList},
+			Elem:       NativeType{proto: protoVersion4, typ: TypeVarchar},
+		}
+		// count = 1<<30 but only a few payload bytes follow.
+		data := make([]byte, 0, 8)
+		count := make([]byte, 4)
+		binary.BigEndian.PutUint32(count, 1<<30)
+		data = append(data, count...)
+		data = append(data, 0, 0, 0, 1, 'x') // one tiny element, nowhere near 1<<30
+		var dst []string
+		err := unmarshalList(info, data, &dst)
+		if err == nil {
+			t.Fatalf("expected error for bogus huge count, got dst=%v (len %d)", dst, len(dst))
+		}
+		if !strings.Contains(err.Error(), "invalid size") {
+			t.Fatalf("expected size-guard error, got: %v", err)
+		}
+	})
+
+	// TypeAscii []string must skip the raw-string fast path so the generic path
+	// can validate ASCII payloads (bytes > 127 are invalid). Otherwise the fast
+	// path's string(elem) would silently accept invalid data, diverging from the
+	// generic path.
+	t.Run("ascii skips fast path and validates", func(t *testing.T) {
+		info := CollectionType{
+			NativeType: NativeType{proto: protoVersion4, typ: TypeList},
+			Elem:       NativeType{proto: protoVersion4, typ: TypeAscii},
+		}
+
+		var fast []string
+		if err := unmarshalListFast(info, buildCQLList([]byte("ok")), &fast); err != errFastPathNotApplicable {
+			t.Fatalf("expected ascii to skip the fast path, got err=%v", err)
+		}
+
+		var bad []string
+		if err := unmarshalList(info, buildCQLList([]byte{0x80}), &bad); err == nil {
+			t.Fatalf("expected error unmarshaling invalid ascii, got %v", bad)
+		}
+
+		var good []string
+		if err := unmarshalList(info, buildCQLList([]byte("hi"), []byte("")), &good); err != nil {
+			t.Fatalf("unexpected error for valid ascii: %v", err)
+		}
+		if len(good) != 2 || good[0] != "hi" || good[1] != "" {
+			t.Fatalf("got %v", good)
+		}
+	})
+}
+
+// TestUnmarshalListTime_NullSlotsCleared verifies []time.Time (timestamp)
+// decodes null slots to the zero time.
+func TestUnmarshalListTime_NullSlotsCleared(t *testing.T) {
+	wire := buildCQLListWithNulls(nil, buildTimestampBytes(1700000000000), nil)
+	info := CollectionType{
+		NativeType: NativeType{proto: protoVersion4, typ: TypeList},
+		Elem:       NativeType{proto: protoVersion4, typ: TypeTimestamp},
+	}
+
+	ghost := time.Date(1999, 1, 1, 0, 0, 0, 0, time.UTC)
+	dst := make([]time.Time, 0, 4)
+	dst = append(dst, ghost, ghost, ghost, ghost)
+
+	if err := unmarshalList(info, wire, &dst); err != nil {
+		t.Fatal(err)
+	}
+	if len(dst) != 3 {
+		t.Fatalf("expected length 3, got %d", len(dst))
+	}
+	if !dst[0].IsZero() {
+		t.Errorf("expected dst[0]=zero time (null slot), got %v", dst[0])
+	}
+	if !dst[1].Equal(time.UnixMilli(1700000000000).UTC()) {
+		t.Errorf("expected dst[1]=1700000000000ms, got %v", dst[1])
+	}
+	if !dst[2].IsZero() {
+		t.Errorf("expected dst[2]=zero time (null slot), got %v", dst[2])
+	}
+}
+
+// Named slice types used by TestUnmarshalListFastPathMatchesReflect to force
+// the generic reflection path while preserving the element Go type.
+type (
+	namedStrings  []string
+	namedInt64s   []int64
+	namedInt32s   []int32
+	namedInts     []int
+	namedInt16s   []int16
+	namedBools    []bool
+	namedBlobs    [][]byte
+	namedFloat32s []float32
+	namedFloat64s []float64
+	namedTimes    []time.Time
+	namedUUIDs    []UUID
+)
+
+// TestUnmarshalListFastPathMatchesReflect is a differential test: for every
+// supported concrete slice type it decodes the SAME wire bytes through both
+// the fast path (concrete *[]T destination) and the generic reflect path (a
+// pointer to a named slice type with the same element type, which bypasses
+// the concrete type switch) and asserts the results are identical.
+// This is the strongest guarantee that the fast path introduces no behavioral
+// regression, especially for nulls, empty lists and edge values.
+func TestUnmarshalListFastPathMatchesReflect(t *testing.T) {
+	t.Parallel()
+
+	mk := func(typ Type) CollectionType {
+		return CollectionType{
+			NativeType: NativeType{proto: protoVersion4, typ: TypeList},
+			Elem:       NativeType{proto: protoVersion4, typ: typ},
+		}
+	}
+
+	// For each case, dst returns a pointer to a concrete slice (fast path) and
+	// named returns a pointer to a NAMED slice type with the SAME element type
+	// (which bypasses the concrete type switch and forces the reflect path,
+	// while preserving the element Go type so the comparison is apples-to-apples).
+	cases := []struct {
+		name  string
+		info  CollectionType
+		data  []byte
+		dst   func() any
+		named func() any
+	}{
+		{
+			name:  "string with null and empty element",
+			info:  mk(TypeVarchar),
+			data:  buildCQLListWithNulls([]byte("a"), nil, []byte("")),
+			dst:   func() any { return new([]string) },
+			named: func() any { return new(namedStrings) },
+		},
+		{
+			name:  "string empty list",
+			info:  mk(TypeVarchar),
+			data:  buildCQLList(),
+			dst:   func() any { return new([]string) },
+			named: func() any { return new(namedStrings) },
+		},
+		{
+			name:  "int64 with null element",
+			info:  mk(TypeBigInt),
+			data:  buildCQLListWithNulls([]byte{0, 0, 0, 0, 0, 0, 0, 9}, nil),
+			dst:   func() any { return new([]int64) },
+			named: func() any { return new(namedInt64s) },
+		},
+		{
+			name:  "int32 with null element",
+			info:  mk(TypeInt),
+			data:  buildCQLListWithNulls([]byte{0, 0, 0, 5}, nil),
+			dst:   func() any { return new([]int32) },
+			named: func() any { return new(namedInt32s) },
+		},
+		{
+			// unmarshalListInt is the only list decoder reached via the
+			// explicit pre-dispatch in unmarshalList for a plain *[]int
+			// destination, and it special-cases n==0 (see Fix #7); this case
+			// guards that its behavior stays identical to the reflect path.
+			name:  "int with null element",
+			info:  mk(TypeInt),
+			data:  buildCQLListWithNulls([]byte{0, 0, 0, 5}, nil),
+			dst:   func() any { return new([]int) },
+			named: func() any { return new(namedInts) },
+		},
+		{
+			name:  "int empty list",
+			info:  mk(TypeInt),
+			data:  buildCQLList(),
+			dst:   func() any { return new([]int) },
+			named: func() any { return new(namedInts) },
+		},
+		{
+			name:  "int16 with null element",
+			info:  mk(TypeSmallInt),
+			data:  buildCQLListWithNulls([]byte{0, 5}, nil),
+			dst:   func() any { return new([]int16) },
+			named: func() any { return new(namedInt16s) },
+		},
+		{
+			name:  "bool with null element",
+			info:  mk(TypeBoolean),
+			data:  buildCQLListWithNulls([]byte{1}, nil),
+			dst:   func() any { return new([]bool) },
+			named: func() any { return new(namedBools) },
+		},
+		{
+			name:  "blob with null and empty element",
+			info:  mk(TypeBlob),
+			data:  buildCQLListWithNulls([]byte{0xDE, 0xAD}, nil, []byte{}),
+			dst:   func() any { return new([][]byte) },
+			named: func() any { return new(namedBlobs) },
+		},
+		{
+			name:  "float32",
+			info:  mk(TypeFloat),
+			data:  buildCQLList([]byte{0x40, 0x49, 0x0f, 0xdb}),
+			dst:   func() any { return new([]float32) },
+			named: func() any { return new(namedFloat32s) },
+		},
+		{
+			name:  "float64",
+			info:  mk(TypeDouble),
+			data:  buildCQLList([]byte{0x40, 0x09, 0x21, 0xfb, 0x54, 0x44, 0x2d, 0x18}),
+			dst:   func() any { return new([]float64) },
+			named: func() any { return new(namedFloat64s) },
+		},
+		{
+			name:  "counter into int64",
+			info:  mk(TypeCounter),
+			data:  buildCQLList([]byte{0, 0, 0, 0, 0, 0, 0, 7}),
+			dst:   func() any { return new([]int64) },
+			named: func() any { return new(namedInt64s) },
+		},
+		{
+			name:  "timestamp with null element",
+			info:  mk(TypeTimestamp),
+			data:  buildCQLListWithNulls(buildTimestampBytes(1700000000000), nil),
+			dst:   func() any { return new([]time.Time) },
+			named: func() any { return new(namedTimes) },
+		},
+		{
+			name:  "timestamp empty list",
+			info:  mk(TypeTimestamp),
+			data:  buildCQLList(),
+			dst:   func() any { return new([]time.Time) },
+			named: func() any { return new(namedTimes) },
+		},
+		{
+			name:  "date with null element",
+			info:  mk(TypeDate),
+			data:  buildCQLListWithNulls(buildDateBytes(19676), nil),
+			dst:   func() any { return new([]time.Time) },
+			named: func() any { return new(namedTimes) },
+		},
+		{
+			name:  "uuid with null and empty elements",
+			info:  mk(TypeUUID),
+			data:  buildCQLListWithNulls([]byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}, nil, make([]byte, 16)),
+			dst:   func() any { return new([]UUID) },
+			named: func() any { return new(namedUUIDs) },
+		},
+		{
+			name:  "timeuuid",
+			info:  mk(TypeTimeUUID),
+			data:  buildCQLListWithNulls([]byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}),
+			dst:   func() any { return new([]UUID) },
+			named: func() any { return new(namedUUIDs) },
+		},
+		{
+			name:  "uuid empty list",
+			info:  mk(TypeUUID),
+			data:  buildCQLList(),
+			dst:   func() any { return new([]UUID) },
+			named: func() any { return new(namedUUIDs) },
+		},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			// Fast path: concrete typed destination.
+			fastPtr := tc.dst()
+			if err := unmarshalList(tc.info, tc.data, fastPtr); err != nil {
+				t.Fatalf("fast path error: %v", err)
+			}
+			fast := reflect.ValueOf(fastPtr).Elem()
+
+			// Generic path: a named slice type with the same element type
+			// bypasses the concrete fast-path switch and forces reflection.
+			genPtr := tc.named()
+			if err := unmarshalList(tc.info, tc.data, genPtr); err != nil {
+				t.Fatalf("reflect path error: %v", err)
+			}
+			gen := reflect.ValueOf(genPtr).Elem()
+
+			// Compare element-by-element (and length / nilness) since the static
+			// types differ (named vs unnamed) but the underlying data must match.
+			if fast.IsNil() != gen.IsNil() {
+				t.Fatalf("nilness mismatch: fast nil=%v reflect nil=%v", fast.IsNil(), gen.IsNil())
+			}
+			if fast.Len() != gen.Len() {
+				t.Fatalf("length mismatch: fast=%d reflect=%d", fast.Len(), gen.Len())
+			}
+			for i := 0; i < fast.Len(); i++ {
+				if !reflect.DeepEqual(fast.Index(i).Interface(), gen.Index(i).Interface()) {
+					t.Fatalf("element %d mismatch: fast=%#v reflect=%#v",
+						i, fast.Index(i).Interface(), gen.Index(i).Interface())
+				}
+			}
+		})
+	}
+}
+
+// TestUnmarshalListNamedTypeFallsBackToReflect verifies that named slice types
+// (e.g. type Strings []string) do NOT match the concrete fast-path type switch
+// and are handled correctly by the generic reflection path. A wrong type
+// assertion here would silently corrupt data.
+func TestUnmarshalListNamedTypeFallsBackToReflect(t *testing.T) {
+	t.Parallel()
+
+	type Strings []string
+	type Ints []int32
+
+	info := CollectionType{
+		NativeType: NativeType{proto: protoVersion4, typ: TypeList},
+		Elem:       NativeType{proto: protoVersion4, typ: TypeVarchar},
+	}
+	data := buildCQLList([]byte("x"), []byte("y"))
+
+	var named Strings
+	if err := unmarshalList(info, data, &named); err != nil {
+		t.Fatal(err)
+	}
+	if len(named) != 2 || named[0] != "x" || named[1] != "y" {
+		t.Fatalf("named []string fallback failed: %#v", named)
+	}
+
+	infoI := CollectionType{
+		NativeType: NativeType{proto: protoVersion4, typ: TypeList},
+		Elem:       NativeType{proto: protoVersion4, typ: TypeInt},
+	}
+	dataI := buildCQLList([]byte{0, 0, 0, 11})
+	var namedI Ints
+	if err := unmarshalList(infoI, dataI, &namedI); err != nil {
+		t.Fatal(err)
+	}
+	if len(namedI) != 1 || namedI[0] != 11 {
+		t.Fatalf("named []int32 fallback failed: %#v", namedI)
+	}
+}
+
+// TestUnmarshalListFastPathWrongElementSize verifies the fast path rejects
+// elements whose length does not match the fixed-width element type, instead
+// of silently producing corrupt values.
+func TestUnmarshalListFastPathWrongElementSize(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		typ  Type
+		data []byte
+		dst  any
+	}{
+		{"int64 wrong size", TypeBigInt, buildCQLList([]byte{0, 0, 0, 1}), new([]int64)},
+		{"int32 wrong size", TypeInt, buildCQLList([]byte{0, 0, 0, 0, 0}), new([]int32)},
+		{"int16 wrong size", TypeSmallInt, buildCQLList([]byte{0, 0, 0}), new([]int16)},
+		{"float32 wrong size", TypeFloat, buildCQLList([]byte{0, 0, 0, 0, 0}), new([]float32)},
+		{"float64 wrong size", TypeDouble, buildCQLList([]byte{0, 0}), new([]float64)},
+		{"bool wrong size", TypeBoolean, buildCQLList([]byte{1, 2}), new([]bool)},
+		{"timestamp wrong size", TypeTimestamp, buildCQLList([]byte{0, 0, 0, 0}), new([]time.Time)},
+		{"timestamp int64 wrong size", TypeTimestamp, buildCQLList([]byte{0, 0, 0, 0}), new([]int64)},
+		{"date wrong size", TypeDate, buildCQLList([]byte{0, 0, 0, 0, 0}), new([]time.Time)},
+		{"uuid wrong size (too short)", TypeUUID, buildCQLList(make([]byte, 15)), new([]UUID)},
+		{"uuid wrong size (too long)", TypeUUID, buildCQLList(make([]byte, 17)), new([]UUID)},
+		{"timeuuid wrong size (too short)", TypeTimeUUID, buildCQLList(make([]byte, 15)), new([]UUID)},
+		{"timeuuid wrong size (too long)", TypeTimeUUID, buildCQLList(make([]byte, 17)), new([]UUID)},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			info := CollectionType{
+				NativeType: NativeType{proto: protoVersion4, typ: TypeList},
+				Elem:       NativeType{proto: protoVersion4, typ: tc.typ},
+			}
+			if err := unmarshalList(info, tc.data, tc.dst); err == nil {
+				t.Fatalf("expected error for %s, got none (dst=%#v)", tc.name,
+					reflect.ValueOf(tc.dst).Elem().Interface())
+			}
+		})
+	}
+}
+
+// TestUnmarshalListFastPathElemTypeMismatch verifies that a concrete slice
+// destination whose Go type does not match the CQL element type falls back to
+// the generic path (which performs the proper validation) rather than decoding
+// through an incorrect fast path.
+func TestUnmarshalListFastPathElemTypeMismatch(t *testing.T) {
+	t.Parallel()
+
+	// *[]string but element type is Int: fast path must decline (return
+	// errFastPathNotApplicable) and the generic path then formats the ints.
+	info := CollectionType{
+		NativeType: NativeType{proto: protoVersion4, typ: TypeList},
+		Elem:       NativeType{proto: protoVersion4, typ: TypeInt},
+	}
+	if err := unmarshalListFast(info, buildCQLList([]byte{0, 0, 0, 1}), new([]string)); err != errFastPathNotApplicable {
+		t.Fatalf("expected errFastPathNotApplicable, got %v", err)
+	}
+	var strs []string
+	if err := Unmarshal(info, buildCQLList([]byte{0, 0, 0, 1}), &strs); err != nil || len(strs) != 1 || strs[0] != "1" {
+		t.Fatalf("generic path: got %q, %v; want [\"1\"]", strs, err)
+	}
+
+	// *[]int64 but element type is Int (4 bytes): must decline, not misdecode.
+	if err := unmarshalListFast(info, buildCQLList([]byte{0, 0, 0, 1}), new([]int64)); err != errFastPathNotApplicable {
+		t.Fatalf("expected errFastPathNotApplicable, got %v", err)
+	}
+}
+
+// TestUnmarshalListFastPathTaken pins dispatch: decoding into each concrete
+// slice type must allocate less than the generic path does for the same element
+// type (a named slice type), which only holds if Unmarshal took the fast path.
+func TestUnmarshalListFastPathTaken(t *testing.T) {
+	const n = 32
+	strs, i64s, i32s, ints := make([]string, n), make([]int64, n), make([]int32, n), make([]int, n)
+	f64s, f32s, bools, blobs := make([]float64, n), make([]float32, n), make([]bool, n), make([][]byte, n)
+	i16s, times, uuids := make([]int16, n), make([]time.Time, n), make([]UUID, n)
+	for i := range n {
+		strs[i], i64s[i], blobs[i] = "abc", int64(i)<<40, []byte{1, 2}
+		times[i], uuids[i] = time.UnixMilli(int64(i)<<30).UTC(), TimeUUID()
+	}
+	cases := []struct {
+		name         string
+		elem         Type
+		src          any
+		fast, normal func() any
+	}{
+		{"varchar", TypeVarchar, strs, func() any { return new([]string) }, func() any { return new(namedStrings) }},
+		{"bigint", TypeBigInt, i64s, func() any { return new([]int64) }, func() any { return new(namedInt64s) }},
+		{"counter", TypeCounter, i64s, func() any { return new([]int64) }, func() any { return new(namedInt64s) }},
+		{"timestamp as int64", TypeTimestamp, i64s, func() any { return new([]int64) }, func() any { return new(namedInt64s) }},
+		{"int", TypeInt, i32s, func() any { return new([]int32) }, func() any { return new(namedInt32s) }},
+		{"int as int", TypeInt, ints, func() any { return new([]int) }, func() any { return new(namedInts) }},
+		{"double", TypeDouble, f64s, func() any { return new([]float64) }, func() any { return new(namedFloat64s) }},
+		{"float", TypeFloat, f32s, func() any { return new([]float32) }, func() any { return new(namedFloat32s) }},
+		{"boolean", TypeBoolean, bools, func() any { return new([]bool) }, func() any { return new(namedBools) }},
+		{"blob", TypeBlob, blobs, func() any { return new([][]byte) }, func() any { return new(namedBlobs) }},
+		{"smallint", TypeSmallInt, i16s, func() any { return new([]int16) }, func() any { return new(namedInt16s) }},
+		{"timestamp", TypeTimestamp, times, func() any { return new([]time.Time) }, func() any { return new(namedTimes) }},
+		{"uuid", TypeUUID, uuids, func() any { return new([]UUID) }, func() any { return new(namedUUIDs) }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			info := CollectionType{
+				NativeType: NativeType{proto: protoVersion4, typ: TypeList},
+				Elem:       NativeType{proto: protoVersion4, typ: tc.elem},
+			}
+			data, err := Marshal(info, tc.src)
+			if err != nil {
+				t.Fatal(err)
+			}
+			allocs := func(dst any) float64 {
+				return testing.AllocsPerRun(20, func() {
+					if err := Unmarshal(info, data, dst); err != nil {
+						t.Fatal(err)
+					}
+				})
+			}
+			if fast, generic := allocs(tc.fast()), allocs(tc.normal()); fast >= generic {
+				t.Fatalf("%T: %v allocs, generic path %v: the fast path was not taken", tc.fast(), fast, generic)
+			}
+		})
+	}
+}
+
+// The blob fast path copies each element out of the frame, as the generic path
+// does: the frame buffer is reused for the next response.
+func TestUnmarshalListBlobCopiesElements(t *testing.T) {
+	info := CollectionType{
+		NativeType: NativeType{proto: protoVersion4, typ: TypeList},
+		Elem:       NativeType{proto: protoVersion4, typ: TypeBlob},
+	}
+	data := buildCQLList([]byte("abc"), []byte("de"))
+	var got [][]byte
+	if err := Unmarshal(info, data, &got); err != nil {
+		t.Fatal(err)
+	}
+	for i := range data {
+		data[i] = 0xEE
+	}
+	if len(got) != 2 || string(got[0]) != "abc" || string(got[1]) != "de" {
+		t.Fatalf("decoded elements alias the frame: %q", got)
+	}
+}
+
+// Any non-zero boolean byte decodes as true, as on the generic path.
+func TestUnmarshalListBoolNonCanonicalTrue(t *testing.T) {
+	info := CollectionType{
+		NativeType: NativeType{proto: protoVersion4, typ: TypeList},
+		Elem:       NativeType{proto: protoVersion4, typ: TypeBoolean},
+	}
+	data := buildCQLList([]byte{2}, []byte{0}, []byte{1})
+	var fast []bool
+	var generic namedBools
+	if err := Unmarshal(info, data, &fast); err != nil {
+		t.Fatal(err)
+	}
+	if err := Unmarshal(info, data, &generic); err != nil {
+		t.Fatal(err)
+	}
+	if want := []bool{true, false, true}; !reflect.DeepEqual(fast, want) || !reflect.DeepEqual([]bool(generic), want) {
+		t.Fatalf("fast %v, generic %v, want %v", fast, generic, want)
+	}
+}
+
+// Every fast-path leaf reports a wrong-width element with its index and the
+// expected width, and list<int> fails the same way into []int and []int32.
+func TestUnmarshalListFastPathElementSizeError(t *testing.T) {
+	cases := []struct {
+		elem Type
+		dst  any
+		want string
+	}{
+		{TypeBoolean, new([]bool), "expected 1-byte boolean element"},
+		{TypeSmallInt, new([]int16), "expected 2-byte smallint element"},
+		{TypeInt, new([]int32), "expected 4-byte int element"},
+		{TypeInt, new([]int), "expected 4-byte int element"},
+		{TypeBigInt, new([]int64), "expected 8-byte int64 element"},
+		{TypeFloat, new([]float32), "expected 4-byte float32 element"},
+		{TypeDouble, new([]float64), "expected 8-byte float64 element"},
+		{TypeTimestamp, new([]time.Time), "expected 8-byte timestamp element"},
+		{TypeDate, new([]time.Time), "expected 4-byte date element"},
+		{TypeUUID, new([]UUID), "expected 16-byte uuid element"},
+		{TypeTimeUUID, new([]UUID), "expected 16-byte timeuuid element"},
+	}
+	data := buildCQLListWithNulls(nil, []byte{1, 2, 3})
+	for _, tc := range cases {
+		info := CollectionType{
+			NativeType: NativeType{proto: protoVersion4, typ: TypeList},
+			Elem:       NativeType{proto: protoVersion4, typ: tc.elem},
+		}
+		err := Unmarshal(info, data, tc.dst)
+		if want := tc.want + ", got 3 bytes at index 1"; err == nil || !strings.HasSuffix(err.Error(), want) {
+			t.Errorf("list<%v> into %T: got %v, want ...%q", tc.elem, tc.dst, err, want)
+		}
+	}
+}
+
+func BenchmarkUnmarshalList(b *testing.B) {
+	// Build a list of 100 strings
+	strElems := make([][]byte, 100)
+	for i := range strElems {
+		strElems[i] = []byte(fmt.Sprintf("element_%03d", i))
+	}
+	strData := buildCQLList(strElems...)
+
+	b.Run("string", func(b *testing.B) {
+		info := CollectionType{
+			NativeType: NativeType{proto: protoVersion4, typ: TypeList},
+			Elem:       NativeType{proto: protoVersion4, typ: TypeVarchar},
+		}
+		b.Run("reflect", func(b *testing.B) {
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				var dst any
+				if err := unmarshalList(info, strData, &dst); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+		b.Run("fast_path", func(b *testing.B) {
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				var dst []string
+				if err := unmarshalList(info, strData, &dst); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	})
+
+	timestampElems := make([][]byte, 100)
+	for i := range timestampElems {
+		b := make([]byte, 8)
+		binary.BigEndian.PutUint64(b, uint64(i*1000000))
+		timestampElems[i] = b
+	}
+	timestampData := buildCQLList(timestampElems...)
+
+	b.Run("timestamp", func(b *testing.B) {
+		info := CollectionType{
+			NativeType: NativeType{proto: protoVersion4, typ: TypeList},
+			Elem:       NativeType{proto: protoVersion4, typ: TypeTimestamp},
+		}
+		b.Run("reflect", func(b *testing.B) {
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				var dst any
+				if err := unmarshalList(info, timestampData, &dst); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+		b.Run("fast_path", func(b *testing.B) {
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				var dst []time.Time
+				if err := unmarshalList(info, timestampData, &dst); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	})
+
+	uuidElems := make([][]byte, 100)
+	for i := range uuidElems {
+		b := make([]byte, 16)
+		binary.BigEndian.PutUint64(b[0:8], uint64(i))
+		binary.BigEndian.PutUint64(b[8:16], uint64(i+1))
+		uuidElems[i] = b
+	}
+	uuidData := buildCQLList(uuidElems...)
+
+	b.Run("uuid", func(b *testing.B) {
+		info := CollectionType{
+			NativeType: NativeType{proto: protoVersion4, typ: TypeList},
+			Elem:       NativeType{proto: protoVersion4, typ: TypeUUID},
+		}
+		b.Run("reflect", func(b *testing.B) {
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				var dst any
+				if err := unmarshalList(info, uuidData, &dst); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+		b.Run("fast_path", func(b *testing.B) {
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				var dst []UUID
+				if err := unmarshalList(info, uuidData, &dst); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	})
 }
