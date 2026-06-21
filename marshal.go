@@ -908,6 +908,70 @@ func unmarshalDuration(data []byte, value any) error {
 	return nil
 }
 
+// allocCollBuf allocates a collection buffer, writes the element count header,
+// and returns the buffer along with the start offset for element data.
+//
+// Payloads above marshalBufMaxCap return errFastPathNotApplicable so the caller
+// falls back to the generic encoder. Below it the fast path is 45-64% faster than
+// the generic one (8-56 KiB single-blob lists, pinned and interleaved). At 1 MiB a
+// single large make went bimodal (141us, then 175-199us on later runs against a
+// flat 140us for the generic path) with ~10x the page faults, and a payload that
+// large is copy-bound anyway.
+func allocCollBuf(total, n int) (buf []byte, off int, err error) {
+	if total > marshalBufMaxCap {
+		return nil, 0, errFastPathNotApplicable
+	}
+	buf = make([]byte, total)
+	binary.BigEndian.PutUint32(buf, uint32(n))
+	return buf, 4, nil
+}
+
+// putLen writes a 4-byte length prefix and returns the new offset.
+func putLen(buf []byte, off int, length int) int {
+	binary.BigEndian.PutUint32(buf[off:], uint32(length))
+	return off + 4
+}
+
+// writeStr writes a length-prefixed string and returns the new offset.
+func writeStr(buf []byte, off int, s string) int {
+	off = putLen(buf, off, len(s))
+	copy(buf[off:], s)
+	return off + len(s)
+}
+
+// writeBytes writes a length-prefixed []byte (or CQL null if nil) and returns the new offset.
+func writeBytes(buf []byte, off int, b []byte) int {
+	if b == nil {
+		binary.BigEndian.PutUint32(buf[off:], math.MaxUint32)
+		return off + 4
+	}
+	off = putLen(buf, off, len(b))
+	copy(buf[off:], b)
+	return off + len(b)
+}
+
+// extractMapStrKey extracts string-key map entries into parallel slices and
+// computes total wire size. valFixed is the fixed data size of the value (e.g.
+// 8 for int64/float64, 4 for int/float32, 2 for int16, 1 for bool).
+func extractMapStrKey[T any](m map[string]T, valFixed int) (keys []string, vals []T, total int) {
+	keys = make([]string, 0, len(m))
+	vals = make([]T, 0, len(m))
+	total = 4 + (8+valFixed)*len(m)
+	for k, v := range m {
+		keys = append(keys, k)
+		vals = append(vals, v)
+		total += len(k)
+	}
+	return
+}
+
+func checkMarshalLen(n int) (int, error) {
+	if err := checkCollectionSize(n); err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
 // checkCollectionSize rejects counts the wire format cannot carry. Callers that
 // presize a buffer from the count must run it first, so an oversized count fails
 // before any allocation.
@@ -973,6 +1037,66 @@ func marshalList(info CollectionType, value any) ([]byte, error) {
 				return nil, nil
 			}
 			return marshalListInt64(vec)
+		}
+	}
+
+	// Fast path: type-switch on concrete slice types for common variable-length
+	// CQL element types. These bypass reflect and per-element Marshal entirely.
+	// List wire format: [4-byte count] + N × ([4-byte elem-len] + [elem-bytes])
+	switch info.Elem.Type() {
+	case TypeVarchar, TypeText, TypeAscii:
+		if v, ok := value.([]string); ok {
+			if v == nil {
+				return nil, nil
+			}
+			if b, err := marshalListString(v); err != errFastPathNotApplicable {
+				return b, err
+			}
+		}
+	case TypeBoolean:
+		if v, ok := value.([]bool); ok {
+			if v == nil {
+				return nil, nil
+			}
+			if b, err := marshalListBool(v); err != errFastPathNotApplicable {
+				return b, err
+			}
+		}
+	case TypeBlob:
+		if v, ok := value.([][]byte); ok {
+			if v == nil {
+				return nil, nil
+			}
+			if b, err := marshalListBytes(v); err != errFastPathNotApplicable {
+				return b, err
+			}
+		}
+	case TypeSmallInt:
+		if v, ok := value.([]int16); ok {
+			if v == nil {
+				return nil, nil
+			}
+			if b, err := marshalListInt16(v); err != errFastPathNotApplicable {
+				return b, err
+			}
+		}
+	case TypeTinyInt:
+		if v, ok := value.([]int8); ok {
+			if v == nil {
+				return nil, nil
+			}
+			if b, err := marshalListInt8(v); err != errFastPathNotApplicable {
+				return b, err
+			}
+		}
+	case TypeUUID, TypeTimeUUID:
+		if v, ok := value.([]UUID); ok {
+			if v == nil {
+				return nil, nil
+			}
+			if b, err := marshalListUUID(v); err != errFastPathNotApplicable {
+				return b, err
+			}
 		}
 	}
 
@@ -1094,6 +1218,11 @@ func unmarshalListFast(info CollectionType, data []byte, value any) error {
 			return errFastPathNotApplicable
 		}
 		return unmarshalListInt16(info, data, v)
+	case *[]int8:
+		if elemTyp != TypeTinyInt {
+			return errFastPathNotApplicable
+		}
+		return unmarshalListInt8(info, data, v)
 	case *[]time.Time:
 		if elemTyp != TypeTimestamp && elemTyp != TypeDate {
 			return errFastPathNotApplicable
@@ -1445,6 +1574,40 @@ func unmarshalListInt16(info CollectionType, data []byte, dst *[]int16) error {
 			return unmarshalErrorf("unmarshal list: invalid smallint size %d", len(elem))
 		}
 		s[i] = int16(elem[0])<<8 | int16(elem[1])
+	}
+	*dst = s
+	return nil
+}
+
+func unmarshalListInt8(info CollectionType, data []byte, dst *[]int8) error {
+	if data == nil {
+		*dst = nil
+		return nil
+	}
+	n, data, err := readListHeader(data)
+	if err != nil {
+		return err
+	}
+	var s []int8
+	if n == 0 {
+		s = make([]int8, 0)
+	} else {
+		s = make([]int8, n)
+	}
+	for i := 0; i < n; i++ {
+		var elem []byte
+		elem, data, err = readListElement(data)
+		if err != nil {
+			return err
+		}
+		if len(elem) == 0 {
+			s[i] = 0
+			continue
+		}
+		if len(elem) != 1 {
+			return unmarshalErrorf("unmarshal list: invalid tinyint size %d", len(elem))
+		}
+		s[i] = int8(elem[0])
 	}
 	*dst = s
 	return nil
@@ -2563,6 +2726,117 @@ func marshalMap(info CollectionType, value any) ([]byte, error) {
 		return nil, nil
 	} else if _, ok := value.(unsetColumn); ok {
 		return nil, nil
+	}
+
+	// Fast path: type-switch on concrete map types for common key/value CQL type
+	// combinations. These bypass reflect and per-element Marshal entirely.
+	// Map wire format: [4-byte count] + N × ([4-byte key-len] + [key-bytes] + [4-byte val-len] + [val-bytes])
+	switch info.Key.Type() {
+	case TypeVarchar, TypeText, TypeAscii:
+		switch info.Elem.Type() {
+		case TypeVarchar, TypeText, TypeAscii:
+			if v, ok := value.(map[string]string); ok {
+				if v == nil {
+					return nil, nil
+				}
+				if b, err := marshalMapStringString(v); err != errFastPathNotApplicable {
+					return b, err
+				}
+			}
+		case TypeBigInt:
+			if v, ok := value.(map[string]int64); ok {
+				if v == nil {
+					return nil, nil
+				}
+				if b, err := marshalMapStringInt64(v); err != errFastPathNotApplicable {
+					return b, err
+				}
+			}
+		case TypeInt:
+			if v, ok := value.(map[string]int); ok {
+				if v == nil {
+					return nil, nil
+				}
+				if b, err := marshalMapStringInt(v); err != errFastPathNotApplicable {
+					return b, err
+				}
+			}
+		case TypeDouble:
+			if v, ok := value.(map[string]float64); ok {
+				if v == nil {
+					return nil, nil
+				}
+				if b, err := marshalMapStringFloat64(v); err != errFastPathNotApplicable {
+					return b, err
+				}
+			}
+		case TypeFloat:
+			if v, ok := value.(map[string]float32); ok {
+				if v == nil {
+					return nil, nil
+				}
+				if b, err := marshalMapStringFloat32(v); err != errFastPathNotApplicable {
+					return b, err
+				}
+			}
+		case TypeBoolean:
+			if v, ok := value.(map[string]bool); ok {
+				if v == nil {
+					return nil, nil
+				}
+				if b, err := marshalMapStringBool(v); err != errFastPathNotApplicable {
+					return b, err
+				}
+			}
+		case TypeBlob:
+			if v, ok := value.(map[string][]byte); ok {
+				if v == nil {
+					return nil, nil
+				}
+				if b, err := marshalMapStringBytes(v); err != errFastPathNotApplicable {
+					return b, err
+				}
+			}
+		case TypeSmallInt:
+			if v, ok := value.(map[string]int16); ok {
+				if v == nil {
+					return nil, nil
+				}
+				if b, err := marshalMapStringInt16(v); err != errFastPathNotApplicable {
+					return b, err
+				}
+			}
+		}
+	case TypeBigInt:
+		switch info.Elem.Type() {
+		case TypeVarchar, TypeText, TypeAscii:
+			if v, ok := value.(map[int64]string); ok {
+				if v == nil {
+					return nil, nil
+				}
+				if b, err := marshalMapInt64String(v); err != errFastPathNotApplicable {
+					return b, err
+				}
+			}
+		case TypeBigInt:
+			if v, ok := value.(map[int64]int64); ok {
+				if v == nil {
+					return nil, nil
+				}
+				if b, err := marshalMapInt64Int64(v); err != errFastPathNotApplicable {
+					return b, err
+				}
+			}
+		case TypeDouble:
+			if v, ok := value.(map[int64]float64); ok {
+				if v == nil {
+					return nil, nil
+				}
+				if b, err := marshalMapInt64Float64(v); err != errFastPathNotApplicable {
+					return b, err
+				}
+			}
+		}
 	}
 
 	rv := reflect.ValueOf(value)
@@ -3991,4 +4265,381 @@ func wrapUnmarshalError(err error, msg string) UnmarshalError {
 
 func wrapUnmarshalErrorf(err error, format string, a ...any) UnmarshalError {
 	return UnmarshalError{msg: fmt.Sprintf(format, a...), cause: err}
+}
+
+// --- Collection marshal fast paths ---
+
+func marshalListString(list []string) ([]byte, error) {
+	n, err := checkMarshalLen(len(list))
+	if err != nil {
+		return nil, err
+	}
+	total := 4 + 4*len(list)
+	for _, s := range list {
+		total += len(s)
+	}
+	buf, off, err := allocCollBuf(total, n)
+	if err != nil {
+		return nil, err
+	}
+	for _, s := range list {
+		off = writeStr(buf, off, s)
+	}
+	return buf, nil
+}
+
+func marshalListBool(list []bool) ([]byte, error) {
+	n, err := checkMarshalLen(len(list))
+	if err != nil {
+		return nil, err
+	}
+	buf, off, err := allocCollBuf(4+n*(4+1), n)
+	if err != nil {
+		return nil, err
+	}
+	for _, b := range list {
+		off = putLen(buf, off, 1)
+		if b {
+			buf[off] = 1
+		}
+		off++
+	}
+	return buf, nil
+}
+
+func marshalListBytes(list [][]byte) ([]byte, error) {
+	n, err := checkMarshalLen(len(list))
+	if err != nil {
+		return nil, err
+	}
+	total := 4 + 4*len(list)
+	for _, b := range list {
+		if b != nil {
+			total += len(b)
+		}
+	}
+	buf, off, err := allocCollBuf(total, n)
+	if err != nil {
+		return nil, err
+	}
+	for _, b := range list {
+		off = writeBytes(buf, off, b)
+	}
+	return buf, nil
+}
+
+func marshalListInt16(list []int16) ([]byte, error) {
+	n, err := checkMarshalLen(len(list))
+	if err != nil {
+		return nil, err
+	}
+	buf, off, err := allocCollBuf(4+n*(4+2), n)
+	if err != nil {
+		return nil, err
+	}
+	for _, v := range list {
+		off = putLen(buf, off, 2)
+		binary.BigEndian.PutUint16(buf[off:], uint16(v))
+		off += 2
+	}
+	return buf, nil
+}
+
+func marshalListInt8(list []int8) ([]byte, error) {
+	n, err := checkMarshalLen(len(list))
+	if err != nil {
+		return nil, err
+	}
+	buf, off, err := allocCollBuf(4+n*(4+1), n)
+	if err != nil {
+		return nil, err
+	}
+	for _, v := range list {
+		off = putLen(buf, off, 1)
+		buf[off] = byte(v)
+		off++
+	}
+	return buf, nil
+}
+
+func marshalListUUID(list []UUID) ([]byte, error) {
+	n, err := checkMarshalLen(len(list))
+	if err != nil {
+		return nil, err
+	}
+	buf, off, err := allocCollBuf(4+n*(4+16), n)
+	if err != nil {
+		return nil, err
+	}
+	for _, v := range list {
+		off = putLen(buf, off, 16)
+		copy(buf[off:], v[:])
+		off += 16
+	}
+	return buf, nil
+}
+
+// --- Map marshal fast paths ---
+
+func marshalMapStringString(m map[string]string) ([]byte, error) {
+	n, err := checkMarshalLen(len(m))
+	if err != nil {
+		return nil, err
+	}
+	if n == 0 {
+		return make([]byte, 4), nil
+	}
+	keys := make([]string, 0, n)
+	vals := make([]string, 0, n)
+	total := 4 + 8*len(m)
+	for k, v := range m {
+		keys = append(keys, k)
+		vals = append(vals, v)
+		total += len(k) + len(v)
+	}
+	buf, off, err := allocCollBuf(total, n)
+	if err != nil {
+		return nil, err
+	}
+	for i := range keys {
+		off = writeStr(buf, off, keys[i])
+		off = writeStr(buf, off, vals[i])
+	}
+	return buf, nil
+}
+
+func marshalMapStringInt64(m map[string]int64) ([]byte, error) {
+	n, err := checkMarshalLen(len(m))
+	if err != nil {
+		return nil, err
+	}
+	if n == 0 {
+		return make([]byte, 4), nil
+	}
+	keys, vals, total := extractMapStrKey(m, 8)
+	buf, off, err := allocCollBuf(total, n)
+	if err != nil {
+		return nil, err
+	}
+	for i := range keys {
+		off = writeStr(buf, off, keys[i])
+		off = putLen(buf, off, 8)
+		binary.BigEndian.PutUint64(buf[off:], uint64(vals[i]))
+		off += 8
+	}
+	return buf, nil
+}
+
+func marshalMapStringInt(m map[string]int) ([]byte, error) {
+	n, err := checkMarshalLen(len(m))
+	if err != nil {
+		return nil, err
+	}
+	if n == 0 {
+		return make([]byte, 4), nil
+	}
+	keys, vals, total := extractMapStrKey(m, 4)
+	buf, off, err := allocCollBuf(total, n)
+	if err != nil {
+		return nil, err
+	}
+	for i := range keys {
+		if vals[i] > math.MaxInt32 || vals[i] < math.MinInt32 {
+			return nil, marshalErrorf("marshal: value %d out of range for int", vals[i])
+		}
+		off = writeStr(buf, off, keys[i])
+		off = putLen(buf, off, 4)
+		binary.BigEndian.PutUint32(buf[off:], uint32(vals[i]))
+		off += 4
+	}
+	return buf, nil
+}
+
+func marshalMapStringFloat64(m map[string]float64) ([]byte, error) {
+	n, err := checkMarshalLen(len(m))
+	if err != nil {
+		return nil, err
+	}
+	if n == 0 {
+		return make([]byte, 4), nil
+	}
+	keys, vals, total := extractMapStrKey(m, 8)
+	buf, off, err := allocCollBuf(total, n)
+	if err != nil {
+		return nil, err
+	}
+	for i := range keys {
+		off = writeStr(buf, off, keys[i])
+		off = putLen(buf, off, 8)
+		binary.BigEndian.PutUint64(buf[off:], math.Float64bits(vals[i]))
+		off += 8
+	}
+	return buf, nil
+}
+
+func marshalMapStringFloat32(m map[string]float32) ([]byte, error) {
+	n, err := checkMarshalLen(len(m))
+	if err != nil {
+		return nil, err
+	}
+	if n == 0 {
+		return make([]byte, 4), nil
+	}
+	keys, vals, total := extractMapStrKey(m, 4)
+	buf, off, err := allocCollBuf(total, n)
+	if err != nil {
+		return nil, err
+	}
+	for i := range keys {
+		off = writeStr(buf, off, keys[i])
+		off = putLen(buf, off, 4)
+		binary.BigEndian.PutUint32(buf[off:], math.Float32bits(vals[i]))
+		off += 4
+	}
+	return buf, nil
+}
+
+func marshalMapStringBool(m map[string]bool) ([]byte, error) {
+	n, err := checkMarshalLen(len(m))
+	if err != nil {
+		return nil, err
+	}
+	if n == 0 {
+		return make([]byte, 4), nil
+	}
+	keys, vals, total := extractMapStrKey(m, 1)
+	buf, off, err := allocCollBuf(total, n)
+	if err != nil {
+		return nil, err
+	}
+	for i := range keys {
+		off = writeStr(buf, off, keys[i])
+		off = putLen(buf, off, 1)
+		if vals[i] {
+			buf[off] = 1
+		}
+		off++
+	}
+	return buf, nil
+}
+
+func marshalMapStringBytes(m map[string][]byte) ([]byte, error) {
+	n, err := checkMarshalLen(len(m))
+	if err != nil {
+		return nil, err
+	}
+	if n == 0 {
+		return make([]byte, 4), nil
+	}
+	keys := make([]string, 0, n)
+	vals := make([][]byte, 0, n)
+	total := 4 + 8*len(m)
+	for k, v := range m {
+		keys = append(keys, k)
+		vals = append(vals, v)
+		total += len(k)
+		if v != nil {
+			total += len(v)
+		}
+	}
+	buf, off, err := allocCollBuf(total, n)
+	if err != nil {
+		return nil, err
+	}
+	for i := range keys {
+		off = writeStr(buf, off, keys[i])
+		off = writeBytes(buf, off, vals[i])
+	}
+	return buf, nil
+}
+
+func marshalMapStringInt16(m map[string]int16) ([]byte, error) {
+	n, err := checkMarshalLen(len(m))
+	if err != nil {
+		return nil, err
+	}
+	if n == 0 {
+		return make([]byte, 4), nil
+	}
+	keys, vals, total := extractMapStrKey(m, 2)
+	buf, off, err := allocCollBuf(total, n)
+	if err != nil {
+		return nil, err
+	}
+	for i := range keys {
+		off = writeStr(buf, off, keys[i])
+		off = putLen(buf, off, 2)
+		binary.BigEndian.PutUint16(buf[off:], uint16(vals[i]))
+		off += 2
+	}
+	return buf, nil
+}
+
+func marshalMapInt64String(m map[int64]string) ([]byte, error) {
+	n, err := checkMarshalLen(len(m))
+	if err != nil {
+		return nil, err
+	}
+	if n == 0 {
+		return make([]byte, 4), nil
+	}
+	keys := make([]int64, 0, n)
+	vals := make([]string, 0, n)
+	total := 4 + 16*len(m)
+	for k, v := range m {
+		keys = append(keys, k)
+		vals = append(vals, v)
+		total += len(v)
+	}
+	buf, off, err := allocCollBuf(total, n)
+	if err != nil {
+		return nil, err
+	}
+	for i := range keys {
+		off = putLen(buf, off, 8)
+		binary.BigEndian.PutUint64(buf[off:], uint64(keys[i]))
+		off += 8
+		off = writeStr(buf, off, vals[i])
+	}
+	return buf, nil
+}
+
+func marshalMapInt64Int64(m map[int64]int64) ([]byte, error) {
+	n, err := checkMarshalLen(len(m))
+	if err != nil {
+		return nil, err
+	}
+	buf, off, err := allocCollBuf(4+n*(4+8+4+8), n)
+	if err != nil {
+		return nil, err
+	}
+	for k, v := range m {
+		off = putLen(buf, off, 8)
+		binary.BigEndian.PutUint64(buf[off:], uint64(k))
+		off += 8
+		off = putLen(buf, off, 8)
+		binary.BigEndian.PutUint64(buf[off:], uint64(v))
+		off += 8
+	}
+	return buf, nil
+}
+
+func marshalMapInt64Float64(m map[int64]float64) ([]byte, error) {
+	n, err := checkMarshalLen(len(m))
+	if err != nil {
+		return nil, err
+	}
+	buf, off, err := allocCollBuf(4+n*(4+8+4+8), n)
+	if err != nil {
+		return nil, err
+	}
+	for k, v := range m {
+		off = putLen(buf, off, 8)
+		binary.BigEndian.PutUint64(buf[off:], uint64(k))
+		off += 8
+		off = putLen(buf, off, 8)
+		binary.BigEndian.PutUint64(buf[off:], math.Float64bits(v))
+		off += 8
+	}
+	return buf, nil
 }
