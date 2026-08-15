@@ -145,8 +145,9 @@ func TestVectorFloat_ByteCompatibility(t *testing.T) {
 }
 
 // TestVectorFloat_NoAliasing supersedes the old slice-reuse optimization:
-// Iter.Scan gives no "valid until next Scan" guarantee, so reusing *dst's
-// backing array across decodes would silently corrupt a retained result.
+// Iter.Scan's "valid until the next Scan" exception covers only []byte storage,
+// so reusing *dst's backing array across decodes would silently corrupt a
+// retained result.
 // Each decode must allocate fresh.
 func TestVectorFloat_NoAliasing(t *testing.T) {
 	t.Run("float64", func(t *testing.T) {

@@ -14,8 +14,9 @@ import (
 // the one already in *dst is tempting — the destination is usually a loop
 // variable — but it aliases every result the caller kept from an earlier
 // decode into the same variable. Iter.Scan documents that it copies into dest,
-// and gocql publishes no "valid until the next Scan" contract, so these tests
-// pin the copying behaviour against a future reuse optimization.
+// and its "valid until the next Scan" exception covers only []byte storage
+// already in dest, so these tests pin the copying behaviour against a future
+// reuse optimization.
 
 func aliasListWire(elems ...[]byte) []byte {
 	out := make([]byte, 4)
@@ -188,5 +189,34 @@ func TestScanLoopRetainsDistinctCollectionSlices(t *testing.T) {
 		if got[0] != want[i] {
 			t.Errorf("row %d: retained slice holds %q, want %q", i, got[0], want[i])
 		}
+	}
+}
+
+// TestScanByteSliceReusesBacking documents the one destination that is not
+// copied: *[]byte reuses its backing array where it fits. This is long-standing
+// gocql behaviour, inherited from serialization/{blob,varchar,text,ascii}, and
+// is now stated on Iter.Scan. The test exists so the documentation and the code
+// move together — if the reuse is ever removed, this fails and the doc comment
+// must be updated with it.
+func TestScanByteSliceReusesBacking(t *testing.T) {
+	col := ColumnInfo{Name: "b", TypeInfo: NativeType{proto: protoVersion4, typ: TypeBlob}}
+	iter := &Iter{
+		meta:    resultMetadata{columns: []ColumnInfo{col}, actualColCount: 1},
+		framer:  &mock.MockFramer{Data: [][]byte{[]byte("row-one"), []byte("row-two")}},
+		numRows: 2,
+	}
+
+	var b []byte
+	var retained [][]byte
+	for iter.Scan(&b) {
+		retained = append(retained, b)
+	}
+	if len(retained) != 2 {
+		t.Fatalf("scanned %d rows, want 2", len(retained))
+	}
+	if string(retained[0]) != "row-two" {
+		t.Fatalf("expected the retained []byte to alias the second row (documented "+
+			"reuse), got %q — if this now reads \"row-one\" the reuse was removed "+
+			"and Iter.Scan's doc comment needs updating", retained[0])
 	}
 }

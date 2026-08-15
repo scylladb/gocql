@@ -1086,7 +1086,8 @@ var errFastPathNotApplicable = errors.New("fast path not applicable")
 // *dst. Reuse looks free but aliases results the caller kept: the ordinary
 // `for iter.Scan(&v) { out = append(out, v) }` loop would leave every element
 // of out pointing at the last row. Iter.Scan documents that it copies into
-// dest, and there is no RawBytes-style "valid until the next Scan" contract.
+// dest; its RawBytes-style "valid until the next Scan" exception covers only
+// []byte storage already in dest, never a slice destination's backing array.
 func unmarshalListFast(info CollectionType, data []byte, value any) error {
 	elemTyp := collectionElemType(info.Elem)
 
@@ -1766,7 +1767,7 @@ func unmarshalVector(info VectorType, data []byte, value any) error {
 				}
 				// Always allocate fresh: reusing *dst's backing array would
 				// alias a result the caller retained from an earlier decode
-				// (Iter.Scan gives no "valid until next Scan" guarantee).
+				// (Iter.Scan's "valid until next Scan" exception is []byte only).
 				vec := make([]float64, dim)
 				unmarshalVectorFloat64(data, vec)
 				*dst = vec
