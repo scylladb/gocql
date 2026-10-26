@@ -156,7 +156,10 @@ Before publishing, verify every merged PR since the candidate's preceding versio
 
 Release publication remains asynchronous after the existing merge-queue gate. The queue classifies its own PR; it does not backfill every earlier merged PR. If manual verification is missed, generated notes can retain omissions or unwanted support entries. Backfills affect future generated notes and do not rewrite published text.
 
+The marker is for GitHub release notes. The local Jira caller skips whole-name `omit-from-release-notes` labeled/unlabeled events, including manual changes. Automatic default-`GITHUB_TOKEN` label mutations do not trigger another label-event workflow. Other Jira events are preserved. Existing Jira copies are not cleaned, and other synchronization paths may restore them.
+
 ## Recovery and verification
+
 
 Use **Re-run failed jobs** in the original **Release publication** run. The
 handoff has a 30-minute job timeout, including a 25-minute landing poll. If GitHub
