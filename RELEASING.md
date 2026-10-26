@@ -47,8 +47,8 @@ and Releases. Tag rules must allow it to create both release tag patterns.
 
 If Actions event policies restrict bookkeeping workflows, permit
 `label-release-notes.yml` to run through `workflow_call` on `merge_group` events,
-in addition to its existing closed-PR and manual recovery events. Only that
-queue job receives pull-request label-write permission.
+in addition to its PR update, closed-PR and manual recovery events. The
+classifier receives issue and pull-request label-write permission.
 
 ## Prepare a release PR
 
@@ -128,6 +128,33 @@ After both module Releases are verified, the separate docs workflow builds and
 publishes the site. Publication and Pages deployment use non-cancelling queues;
 validation can cancel superseded runs. The publisher does not run candidate
 release scripts with signing credentials.
+
+## Release-note classification
+
+The publish command uses GitHub's generated notes, which read `.github/release.yml` and omit PRs labeled `omit-from-release-notes`. **Label support-only release changes** runs pinned `actions/labeler` when a PR is opened, updated, reopened, edited, or closed, and through the existing native merge-queue caller. Its `.github/labeler.yml` filename union must match every changed filename. Documentation, Go test files, dedicated fixtures/benchmarks, and selected CI/development files qualify, including mixtures of those paths.
+
+Root and LZ4 module manifests, production code, release-controller code, the root Makefile, release-note controls, unknown paths, and mixed support/production PRs stay visible. `internal/tests` can be imported by production code, so its ordinary Go files stay visible too. The dedicated `tests/` tree is omitted entirely, including its importable serialization helpers. The guard reads this same policy for both paths of renames, rejects empty, incomplete or changing file metadata, and checks the actual label after the action. `sync-labels: true` removes the label when a complete classification no longer matches.
+
+Runs are serialized per PR and use trusted workflow-revision tooling (the queue base revision for merge-group events) without checking out or executing PR code. Manual dispatch must run from `master`; its target is confirmed as a PR before checkout or dependency setup. Unconfirmed targets, including ordinary issues, receive no label writes. For confirmed PRs, failed or unexpectedly skipped setup/classification attempts omission-label cleanup without depending on the checkout or installed helper. Failed verification also attempts cleanup. Errors remain visible, and API outages can prevent removal. Before/after snapshot checks do not make classification atomic or race-free.
+
+When the queue base predates the classifier helper, the deployment PR stays visible
+in release notes. The queue removes any omission marker and verifies its absence
+without loading tooling from the candidate. Cleanup or verification failure still
+blocks the queue. Once the helper lands on `master`, queue entries use normal
+classification.
+
+Before publishing, verify every merged PR since the candidate's preceding version tag whose labels will feed generated notes, including PRs that already carry the omission marker:
+
+1. Recheck each PR using **Actions → Label support-only release changes → Run workflow**, select `master`, and supply `pr_number`. The equivalent command is:
+
+   ```sh
+   gh workflow run label-release-notes.yml --ref master -f pr_number=123
+   ```
+
+2. Wait for that run to succeed. Confirm its PR number and logged final head/base, file count, snapshot hash and `omit` value. Check that the run describes the PR's final merged contents, not an earlier revision, and inspect the actual PR label and files against the policy. A failed, skipped, pending or outdated run does not establish eligibility; investigate and rerun before publishing.
+3. Enqueue the release PR only after these checks. Recheck any PR whose contents or classification changed during verification.
+
+Release publication remains asynchronous after the existing merge-queue gate. The queue classifies its own PR; it does not backfill every earlier merged PR. If manual verification is missed, generated notes can retain omissions or unwanted support entries. Backfills affect future generated notes and do not rewrite published text.
 
 ## Recovery and verification
 
