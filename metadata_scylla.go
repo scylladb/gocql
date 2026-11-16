@@ -289,6 +289,21 @@ type IndexMetadata struct {
 	ClusteringColumns []*ColumnMetadata
 }
 
+// hasRelation reports whether name is a table, a view, or an index's backing view,
+// or is invalidated and so left to its pending lookup (an ALTER racing a refresh
+// must not evict live tablets). Mirrors compileMetadata, which omits index
+// backing views from Views; Scylla stores those views as "<index>_index".
+func (ks *KeyspaceMetadata) hasRelation(name string) bool {
+	_, isTable := ks.Tables[name]
+	_, isView := ks.Views[name]
+	_, isPending := ks.tablesInvalidated[name]
+	isIndex := false
+	if base, ok := strings.CutSuffix(name, "_index"); ok {
+		_, isIndex = ks.Indexes[base]
+	}
+	return isTable || isView || isPending || isIndex
+}
+
 func (t *TableMetadata) Equals(other *TableMetadata) bool {
 	if t == nil || other == nil {
 		return t == other
@@ -423,12 +438,14 @@ func (c *cowKeyspaceMetadataMap) set(keyspaceName string, keyspaceMetadata *Keys
 
 // replaceKeyspace publishes replacement, carrying forward categories
 // invalidated after the start generations so stale fetched values don't win.
-func (c *cowKeyspaceMetadataMap) replaceKeyspace(keyspaceName string, replacement *KeyspaceMetadata, startTypesGeneration, startFunctionsGeneration, startAggregatesGeneration uint64) {
+// It returns the entry it replaced, or nil.
+func (c *cowKeyspaceMetadataMap) replaceKeyspace(keyspaceName string, replacement *KeyspaceMetadata, startTypesGeneration, startFunctionsGeneration, startAggregatesGeneration uint64) *KeyspaceMetadata {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	m := c.get()
-	if current, ok := m[keyspaceName]; ok && current != nil {
+	current := m[keyspaceName]
+	if current != nil {
 		preserved := false
 		if current.typesInvalidationGen > startTypesGeneration {
 			preserved = true
@@ -464,6 +481,7 @@ func (c *cowKeyspaceMetadataMap) replaceKeyspace(keyspaceName string, replacemen
 	}
 	newM[keyspaceName] = replacement
 	c.keyspaceMap.Store(&newM)
+	return current
 }
 
 func (c *cowKeyspaceMetadataMap) invalidateTable(keyspaceName, tableName string) {
@@ -987,8 +1005,13 @@ func (s *metadataDescriber) refreshAllSchema() error {
 			continue
 		}
 
-		for tableName, tableMetadata := range metadata.Tables {
-			if updatedTableMetadata, ok := updatedMetadata.Tables[tableName]; !ok || !tableMetadata.Equals(updatedTableMetadata) {
+		for tableName := range metadata.Tables {
+			if !updatedMetadata.hasRelation(tableName) {
+				s.RemoveTabletsWithTable(keyspaceName, tableName)
+			}
+		}
+		for tableName := range metadata.tablesInvalidated {
+			if !updatedMetadata.hasRelation(tableName) {
 				s.RemoveTabletsWithTable(keyspaceName, tableName)
 			}
 		}
@@ -1092,7 +1115,16 @@ func (s *metadataDescriber) refreshKeyspaceSchema(keyspaceName string) error {
 	keyspace.functionsInvalidationGen = startFunctionsGeneration
 	keyspace.aggregatesInvalidationGen = startAggregatesGeneration
 
-	s.metadata.keyspaceMetadata.replaceKeyspace(keyspaceName, keyspace, startTypesGeneration, startFunctionsGeneration, startAggregatesGeneration)
+	prev := s.metadata.keyspaceMetadata.replaceKeyspace(keyspaceName, keyspace, startTypesGeneration, startFunctionsGeneration, startAggregatesGeneration)
+	// The fresh entry drops the invalidation markers, the last trace of a table
+	// whose DROPPED event was missed; evict its tablets now or they leak.
+	if prev != nil {
+		for tableName := range prev.tablesInvalidated {
+			if !keyspace.hasRelation(tableName) {
+				s.RemoveTabletsWithTable(keyspaceName, tableName)
+			}
+		}
+	}
 
 	return nil
 }
@@ -1135,9 +1167,12 @@ func (s *metadataDescriber) refreshTableSchema(keyspaceName, tableName string) e
 
 	// Atomically clone-and-swap the keyspace metadata to avoid data races
 	// with concurrent readers.
+	dropped := false
 	applied := s.metadata.keyspaceMetadata.updateKeyspace(keyspaceName, func(ks *KeyspaceMetadata) {
 		if len(tables) == 0 {
 			ks.removeTable(tableName)
+			// removeTable clears the marker refreshAllSchema would use to drop these tablets.
+			dropped = !ks.hasRelation(tableName)
 		} else {
 			compileTableMetadata(ks, tables, columns, indexes, views)
 			if ks.tablesInvalidated != nil {
@@ -1149,6 +1184,9 @@ func (s *metadataDescriber) refreshTableSchema(keyspaceName, tableName string) e
 		// Keyspace was removed between the initial check and the update.
 		// Fall back to a full keyspace refresh to recover.
 		return s.deduplicatedRefreshKeyspace(keyspaceName)
+	}
+	if dropped {
+		s.RemoveTabletsWithTable(keyspaceName, tableName)
 	}
 	return nil
 }
