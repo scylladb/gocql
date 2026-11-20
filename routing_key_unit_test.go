@@ -514,8 +514,9 @@ func TestRoutingKeyInfoNoConnection(t *testing.T) {
 	defer restoreHosts()
 
 	for i := 0; i < 2; i++ {
-		if _, err := s.routingKeyInfo(context.Background(), routingInsertGlobal, "", 0); err == nil {
-			t.Fatal("expected an error with no connection available")
+		_, err := s.routingKeyInfo(context.Background(), routingInsertGlobal, "", 0)
+		if err == nil || !strings.Contains(err.Error(), "no connection available") {
+			t.Fatalf("err = %v, want no connection available", err)
 		}
 		if routingKeyInfoCached(s, "", routingInsertGlobal) {
 			t.Fatal("no-connection error was cached")
