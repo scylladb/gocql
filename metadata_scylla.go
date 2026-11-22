@@ -34,6 +34,7 @@ type KeyspaceMetadata struct {
 	StrategyClass             string
 	CreateStmts               string
 	createStmtsSeq            uint64 // fetch order of CreateStmts, from invalidationGen
+	hasServerDescribe         bool   // the server returned DESCRIBE text, so GetKeyspace refetches it when empty
 	DurableWrites             bool
 	typesInvalidated          bool
 	functionsInvalidated      bool
@@ -60,6 +61,7 @@ func (ks *KeyspaceMetadata) Clone() *KeyspaceMetadata {
 		Views:                     maps.Clone(ks.Views),
 		CreateStmts:               ks.CreateStmts,
 		createStmtsSeq:            ks.createStmtsSeq,
+		hasServerDescribe:         ks.hasServerDescribe,
 		typesInvalidated:          ks.typesInvalidated,
 		functionsInvalidated:      ks.functionsInvalidated,
 		aggregatesInvalidated:     ks.aggregatesInvalidated,
@@ -466,12 +468,18 @@ func (c *cowKeyspaceMetadataMap) replaceKeyspace(keyspaceName string, replacemen
 			replacement.Aggregates = current.Aggregates
 		}
 		// Keep the DESCRIBE fetched later; a still-dirty entry has no matching text.
-		if preserved {
-			if current.needsPartialRefresh() {
-				replacement.CreateStmts, replacement.createStmtsSeq = "", 0
-			} else if current.createStmtsSeq > replacement.createStmtsSeq {
-				replacement.CreateStmts, replacement.createStmtsSeq = current.CreateStmts, current.createStmtsSeq
+		// A clear keeps the higher seq, so older text cannot replace it later.
+		if preserved && current.needsPartialRefresh() {
+			replacement.CreateStmts, replacement.createStmtsSeq = "", max(current.createStmtsSeq, replacement.createStmtsSeq)
+		} else if current.createStmtsSeq > replacement.createStmtsSeq {
+			// A table refresh or refetch ran after this DESCRIBE, so its text may predate an ALTER.
+			// Without preserved categories, drop it rather than keep either text, so GetKeyspace refetches.
+			text := current.CreateStmts
+			if !preserved {
+				text = ""
 			}
+			replacement.CreateStmts, replacement.createStmtsSeq = text, current.createStmtsSeq
+			replacement.hasServerDescribe = replacement.hasServerDescribe || current.hasServerDescribe
 		}
 	}
 
@@ -778,14 +786,53 @@ func (s *metadataDescriber) GetKeyspace(keyspaceName string) (*KeyspaceMetadata,
 	metadata, _, err := s.getKeyspaceInternal(keyspaceName)
 	// Invalidated tables (ALTER TABLE, or ALTER TYPE's dependent tables) are
 	// absent from Tables until refetched. Bounded, as tables may keep changing.
+	// A table refresh also clears the DESCRIBE text, refetched once so ToCQL
+	// does not render client-side, which drops Scylla options.
 	const maxTableRefreshAttempts = 3
-	for attempt := 0; err == nil && len(metadata.tablesInvalidated) > 0 && attempt < maxTableRefreshAttempts; attempt++ {
-		if err = s.refreshInvalidatedTables(keyspaceName, metadata, attempt == maxTableRefreshAttempts-1); err != nil {
+	tableAttempts, describeRefetched := 0, false
+	for err == nil {
+		if len(metadata.tablesInvalidated) > 0 && tableAttempts < maxTableRefreshAttempts {
+			tableAttempts++
+			err = s.refreshInvalidatedTables(keyspaceName, metadata, tableAttempts == maxTableRefreshAttempts)
+		} else if len(metadata.tablesInvalidated) == 0 && !describeRefetched && metadata.hasServerDescribe && metadata.CreateStmts == "" {
+			describeRefetched = true
+			err = s.refreshCreateStmts(keyspaceName)
+		} else {
+			break
+		}
+		if err != nil {
 			return nil, err
 		}
 		metadata, _, err = s.getKeyspaceInternal(keyspaceName)
 	}
-	return metadata, err
+	if err != nil {
+		return nil, err
+	}
+	// Tables and ToCQL would silently omit the missing tables.
+	if len(metadata.tablesInvalidated) > 0 {
+		return nil, fmt.Errorf("gocql: keyspace %q: tables kept changing during %d schema refresh attempts", keyspaceName, maxTableRefreshAttempts)
+	}
+	// Text still empty only under churn: ToCQL then renders client-side.
+	return metadata, nil
+}
+
+// refreshCreateStmts refetches the DESCRIBE text that a table refresh cleared.
+func (s *metadataDescriber) refreshCreateStmts(keyspaceName string) error {
+	_, err, _ := s.keyspaceGroup.Do(keyspaceName+"\x00describe", func() (any, error) {
+		seq := invalidationGen.Add(1)
+		text, err := getCreateStatements(s.session, keyspaceName)
+		if err != nil {
+			return nil, err
+		}
+		s.metadata.keyspaceMetadata.updateKeyspace(keyspaceName, func(ks *KeyspaceMetadata) {
+			// A dirty category is refetched with its own text by the partial refresh.
+			if seq > ks.createStmtsSeq && !ks.needsPartialRefresh() {
+				ks.CreateStmts, ks.createStmtsSeq, ks.hasServerDescribe = string(text), seq, len(text) > 0
+			}
+		})
+		return nil, nil
+	})
+	return err
 }
 
 // refreshInvalidatedTables refetches each invalidated table of the snapshot,
@@ -1122,7 +1169,7 @@ func (s *metadataDescriber) refreshKeyspaceSchema(keyspaceName string) error {
 	}
 
 	compileMetadata(keyspace, tables, columns, functions, aggregates, types, indexes, views, createStmts)
-	keyspace.createStmtsSeq = createStmtsSeq
+	keyspace.createStmtsSeq, keyspace.hasServerDescribe = createStmtsSeq, len(createStmts) > 0
 	keyspace.typesInvalidationGen = startTypesGeneration
 	keyspace.functionsInvalidationGen = startFunctionsGeneration
 	keyspace.aggregatesInvalidationGen = startAggregatesGeneration
@@ -1198,7 +1245,13 @@ func (s *metadataDescriber) refreshTableSchema(keyspaceName, tableName string) e
 			}
 			dropped = !isView
 		}
+		// Taken after the queries: DESCRIBE text fetched before or alongside them is older.
+		clearSeq := invalidationGen.Add(1)
 		found, applied := s.metadata.keyspaceMetadata.updateKeyspaceFrom(keyspaceName, expected, func(ks *KeyspaceMetadata) {
+			// The DESCRIBE text no longer matches Tables; GetKeyspace refetches it.
+			if clearSeq > ks.createStmtsSeq {
+				ks.CreateStmts, ks.createStmtsSeq = "", clearSeq
+			}
 			if len(tables) == 0 {
 				ks.removeTable(tableName)
 			} else {
@@ -1353,9 +1406,9 @@ func (s *metadataDescriber) refreshPartialKeyspaceSchema(keyspaceName string, sn
 		if changed {
 			if ks.needsPartialRefresh() {
 				// The fetched text can't match a category still dirty.
-				ks.CreateStmts, ks.createStmtsSeq = "", 0
+				ks.CreateStmts, ks.createStmtsSeq = "", max(ks.createStmtsSeq, createStmtsSeq)
 			} else if createStmtsSeq > ks.createStmtsSeq {
-				ks.CreateStmts, ks.createStmtsSeq = string(createStmts), createStmtsSeq
+				ks.CreateStmts, ks.createStmtsSeq, ks.hasServerDescribe = string(createStmts), createStmtsSeq, len(createStmts) > 0
 			}
 		}
 	})

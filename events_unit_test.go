@@ -2348,3 +2348,233 @@ func TestRefreshKeyspaceQuotesDescribeName(t *testing.T) {
 		}
 	}
 }
+
+// After ALTER TABLE, ToCQL must not return the old DESCRIBE text, nor fall
+// back to the client-side renderer, which drops Scylla table options. The text
+// may already be empty, e.g. cleared while a category was dirty.
+func TestTableEventRefetchesCreateStmts(t *testing.T) {
+	t.Parallel()
+	for _, initial := range []string{"STALE DESCRIBE OUTPUT", ""} {
+		t.Run(fmt.Sprintf("initial=%q", initial), func(t *testing.T) {
+			t.Parallel()
+			testTableEventRefetchesCreateStmts(t, initial)
+		})
+	}
+}
+
+func testTableEventRefetchesCreateStmts(t *testing.T, initial string) {
+	s, ctrl := refreshAllSchemaSession(t)
+	s.metadataDescriber.metadata.keyspaceMetadata.updateKeyspace("ks1", func(ks *KeyspaceMetadata) {
+		ks.CreateStmts, ks.hasServerDescribe = initial, true
+	})
+	s.handleSchemaEvent([]frame{
+		&frm.SchemaChangeTable{Change: "UPDATED", Keyspace: "ks1", Object: "t1"},
+		&frm.SchemaChangeTable{Change: "UPDATED", Keyspace: "ks1", Object: "t2"},
+	})
+	ctrl.mu.Lock()
+	ctrl.describeText = "FRESH DESCRIBE OUTPUT"
+	ctrl.mu.Unlock()
+	ctrl.resetQueries()
+
+	// GetTable alone must not pay for a keyspace-wide DESCRIBE.
+	if _, err := s.metadataDescriber.GetTable("ks1", "t1"); err != nil {
+		t.Fatal(err)
+	}
+	if slices.ContainsFunc(ctrl.getStatements(), func(stmt string) bool { return strings.HasPrefix(stmt, "DESCRIBE") }) {
+		t.Fatalf("GetTable issued DESCRIBE:\n%s", strings.Join(ctrl.getStatements(), "\n"))
+	}
+
+	ks, err := s.metadataDescriber.GetKeyspace("ks1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := ks.Tables["t2"]; !ok {
+		t.Fatal("t2 missing")
+	}
+	cql, err := ks.ToCQL()
+	if err != nil {
+		t.Fatalf("ToCQL: %v", err)
+	}
+	if cql != "FRESH DESCRIBE OUTPUT" {
+		t.Fatalf("ToCQL = %q, want the refetched DESCRIBE text", cql)
+	}
+}
+
+// Tables still invalidated after the bounded attempts must surface as an
+// error, not as metadata whose Tables and ToCQL silently omit them. Here a
+// type is dirtied during the forced full refresh, so the reread runs a partial
+// refresh, and a TABLE event lands during that partial refresh's DESCRIBE.
+func TestGetKeyspaceErrorsWhenTablesKeepChanging(t *testing.T) {
+	t.Parallel()
+	s, ctrl := refreshAllSchemaSession(t)
+	s.handleSchemaEvent([]frame{&frm.SchemaChangeTable{Change: "UPDATED", Keyspace: "ks1", Object: "t1"}})
+	var perTable atomic.Int32
+	var fullDone, injected atomic.Bool
+	ctrl.mu.Lock()
+	ctrl.iterFor = func(stmt string) *Iter {
+		switch {
+		case strings.Contains(stmt, "system_schema.tables") && strings.Contains(stmt, "table_name = ?"):
+			// Each per-table refresh sees the other table change, so the last attempt is a full refresh.
+			s.metadataDescriber.invalidateTableSchema("ks1", []string{"t1", "t2"}[perTable.Add(1)%2])
+		case strings.Contains(stmt, "system_schema.tables"):
+			s.metadataDescriber.invalidateTypesSchema("ks1")
+			fullDone.Store(true)
+		case strings.HasPrefix(stmt, "DESCRIBE KEYSPACE") && fullDone.Load():
+			// Only once the full refresh has published: no table pending, the type still dirty.
+			if ks, _ := s.metadataDescriber.metadata.keyspaceMetadata.getKeyspace("ks1"); len(ks.tablesInvalidated) == 0 &&
+				ks.typesInvalidated && injected.CompareAndSwap(false, true) {
+				s.metadataDescriber.invalidateTableSchema("ks1", "t2")
+			}
+		}
+		return nil
+	}
+	ctrl.mu.Unlock()
+
+	ks, err := s.metadataDescriber.GetKeyspace("ks1")
+	if !injected.Load() {
+		t.Fatal("the TABLE event was not injected after the full refresh")
+	}
+	if err == nil || ks != nil {
+		t.Fatalf("GetKeyspace = (%v, %v), want an error and no metadata", ks, err)
+	}
+}
+
+// DESCRIBE text a partial refresh fetched before a table refresh is older than
+// that refresh, so it must not replace the cleared text.
+func TestTableRefreshDuringPartialRefreshKeepsTextCleared(t *testing.T) {
+	t.Parallel()
+	s, ctrl := refreshAllSchemaSession(t)
+	s.handleSchemaEvent([]frame{&frm.SchemaChangeType{Change: "CREATED", Keyspace: "ks1", Object: "my_type"}})
+	var once sync.Once
+	ctrl.mu.Lock()
+	ctrl.describeText = "OLD DESCRIBE OUTPUT"
+	ctrl.iterFor = func(stmt string) *Iter {
+		if strings.HasPrefix(stmt, "DESCRIBE KEYSPACE") {
+			once.Do(func() {
+				if err := s.metadataDescriber.refreshTableSchema("ks1", "t1"); err != nil {
+					t.Errorf("table refresh: %v", err)
+				}
+			})
+		}
+		return nil
+	}
+	ctrl.mu.Unlock()
+
+	ks, err := s.metadataDescriber.GetKeyspace("ks1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ks.CreateStmts != "" {
+		t.Fatalf("CreateStmts = %q, want cleared", ks.CreateStmts)
+	}
+}
+
+// The same holds for DESCRIBE text a full refresh fetched before the table refresh.
+func TestTableRefreshDuringFullRefreshKeepsTextCleared(t *testing.T) {
+	t.Parallel()
+	s, ctrl := refreshAllSchemaSession(t)
+	var once sync.Once
+	ctrl.mu.Lock()
+	ctrl.describeText = "OLD DESCRIBE OUTPUT"
+	ctrl.iterFor = func(stmt string) *Iter {
+		if strings.HasPrefix(stmt, "DESCRIBE KEYSPACE") {
+			once.Do(func() {
+				if err := s.metadataDescriber.refreshTableSchema("ks1", "t1"); err != nil {
+					t.Errorf("table refresh: %v", err)
+				}
+			})
+		}
+		return nil
+	}
+	ctrl.mu.Unlock()
+
+	if err := s.metadataDescriber.refreshKeyspaceSchema("ks1"); err != nil {
+		t.Fatal(err)
+	}
+	ks, _ := s.metadataDescriber.metadata.keyspaceMetadata.getKeyspace("ks1")
+	if ks.CreateStmts != "" {
+		t.Fatalf("CreateStmts = %q, want cleared", ks.CreateStmts)
+	}
+}
+
+// DESCRIBE text fetched while the table queries run may predate what they
+// returned, so it must not survive the table refresh either.
+func TestPartialRefreshDuringTableQueriesKeepsTextCleared(t *testing.T) {
+	t.Parallel()
+	s, ctrl := refreshAllSchemaSession(t)
+	s.handleSchemaEvent([]frame{&frm.SchemaChangeType{Change: "CREATED", Keyspace: "ks1", Object: "my_type"}})
+	var once sync.Once
+	ctrl.mu.Lock()
+	ctrl.describeText = "OLD DESCRIBE OUTPUT"
+	ctrl.iterFor = func(stmt string) *Iter {
+		if strings.Contains(stmt, "system_schema.tables") && strings.Contains(stmt, "table_name = ?") {
+			once.Do(func() {
+				snapshot, _ := s.metadataDescriber.metadata.keyspaceMetadata.getKeyspace("ks1")
+				if err := s.metadataDescriber.refreshPartialKeyspaceSchema("ks1", snapshot); err != nil {
+					t.Errorf("partial refresh: %v", err)
+				}
+			})
+		}
+		return nil
+	}
+	ctrl.mu.Unlock()
+
+	if err := s.metadataDescriber.refreshTableSchema("ks1", "t1"); err != nil {
+		t.Fatal(err)
+	}
+	ks, _ := s.metadataDescriber.metadata.keyspaceMetadata.getKeyspace("ks1")
+	if ks.CreateStmts != "" {
+		t.Fatalf("CreateStmts = %q, want cleared", ks.CreateStmts)
+	}
+}
+
+// A partial refresh that leaves a category dirty clears the text but keeps
+// the higher seq, so older text cannot replace that clear later.
+func TestPartialRefreshDirtyClearKeepsHigherSeq(t *testing.T) {
+	t.Parallel()
+	s, _ := refreshAllSchemaSession(t)
+	s.handleSchemaEvent([]frame{&frm.SchemaChangeType{Change: "CREATED", Keyspace: "ks1", Object: "my_type"}})
+	snapshot, _ := s.metadataDescriber.metadata.keyspaceMetadata.getKeyspace("ks1")
+	high := invalidationGen.Add(1000)
+	s.metadataDescriber.metadata.keyspaceMetadata.updateKeyspace("ks1", func(ks *KeyspaceMetadata) {
+		ks.CreateStmts, ks.createStmtsSeq = "", high
+		ks.invalidateFunctions() // dirtied after the snapshot, so it stays dirty
+	})
+
+	if err := s.metadataDescriber.refreshPartialKeyspaceSchema("ks1", snapshot); err != nil {
+		t.Fatal(err)
+	}
+	ks, _ := s.metadataDescriber.metadata.keyspaceMetadata.getKeyspace("ks1")
+	if ks.CreateStmts != "" || ks.createStmtsSeq < high {
+		t.Fatalf("CreateStmts = %q, seq = %d, want cleared with seq >= %d", ks.CreateStmts, ks.createStmtsSeq, high)
+	}
+}
+
+// A TABLE event during the DESCRIBE refetch still gets its table refreshed,
+// rather than failing GetKeyspace with no retry.
+func TestGetKeyspaceRefreshesTableInvalidatedDuringDescribeRefetch(t *testing.T) {
+	t.Parallel()
+	s, ctrl := refreshAllSchemaSession(t)
+	s.metadataDescriber.metadata.keyspaceMetadata.updateKeyspace("ks1", func(ks *KeyspaceMetadata) {
+		ks.hasServerDescribe = true
+	})
+	s.handleSchemaEvent([]frame{&frm.SchemaChangeTable{Change: "UPDATED", Keyspace: "ks1", Object: "t1"}})
+	var once sync.Once
+	ctrl.mu.Lock()
+	ctrl.describeText = "FRESH DESCRIBE OUTPUT"
+	ctrl.iterFor = func(stmt string) *Iter {
+		if strings.HasPrefix(stmt, "DESCRIBE KEYSPACE") {
+			once.Do(func() { s.metadataDescriber.invalidateTableSchema("ks1", "t2") })
+		}
+		return nil
+	}
+	ctrl.mu.Unlock()
+
+	ks, err := s.metadataDescriber.GetKeyspace("ks1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := ks.Tables["t2"]; !ok {
+		t.Fatal("t2 missing")
+	}
+}
