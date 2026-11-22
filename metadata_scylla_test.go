@@ -804,6 +804,9 @@ func TestCowKeyspaceMetadataMapReplaceKeyspaceKeepsCreateStmtsAfterCompletedPart
 				if got.CreateStmts != want {
 					t.Fatalf("CreateStmts = %q, want %q", got.CreateStmts, want)
 				}
+				if dirty && got.createStmtsSeq != 10 {
+					t.Fatalf("createStmtsSeq = %d, want 10 (the higher one) so older text cannot replace the clear", got.createStmtsSeq)
+				}
 				switch cat {
 				case "types":
 					if len(got.Types) != 1 {
@@ -820,6 +823,29 @@ func TestCowKeyspaceMetadataMapReplaceKeyspaceKeepsCreateStmtsAfterCompletedPart
 				}
 			})
 		}
+	}
+}
+
+// With no category preserved, a full refresh whose DESCRIBE predates the current
+// text (a table clear, or a refetch after an ALTER) must not publish its older
+// text: it is dropped, keeping the higher seq, so GetKeyspace refetches it.
+func TestCowKeyspaceMetadataMapReplaceKeyspaceKeepsNewerClear(t *testing.T) {
+	t.Parallel()
+	for _, current := range []string{"", "refetched after ALTER"} {
+		m := &cowKeyspaceMetadataMap{}
+		m.set("test_ks", &KeyspaceMetadata{Name: "test_ks", CreateStmts: current, createStmtsSeq: 10, hasServerDescribe: true})
+		m.replaceKeyspace("test_ks", &KeyspaceMetadata{Name: "test_ks", CreateStmts: "pre-ALTER describe", createStmtsSeq: 5, hasServerDescribe: true}, 0, 0, 0)
+		got, _ := m.getKeyspace("test_ks")
+		if got.CreateStmts != "" || got.createStmtsSeq != 10 || !got.hasServerDescribe {
+			t.Errorf("current %q: got CreateStmts=%q seq=%d hasServerDescribe=%v, want \"\", 10, true", current, got.CreateStmts, got.createStmtsSeq, got.hasServerDescribe)
+		}
+	}
+	// A newer full refresh still publishes its own text.
+	m := &cowKeyspaceMetadataMap{}
+	m.set("test_ks", &KeyspaceMetadata{Name: "test_ks", CreateStmts: "old", createStmtsSeq: 5, hasServerDescribe: true})
+	m.replaceKeyspace("test_ks", &KeyspaceMetadata{Name: "test_ks", CreateStmts: "full describe", createStmtsSeq: 10, hasServerDescribe: true}, 0, 0, 0)
+	if got, _ := m.getKeyspace("test_ks"); got.CreateStmts != "full describe" {
+		t.Errorf("newer full refresh: CreateStmts = %q, want %q", got.CreateStmts, "full describe")
 	}
 }
 
