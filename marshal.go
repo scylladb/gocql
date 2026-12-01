@@ -1494,6 +1494,9 @@ func unmarshalInet(data []byte, value any) error {
 }
 
 func marshalTuple(info TypeInfo, value any) ([]byte, error) {
+	if value == nil {
+		return nil, nil
+	}
 	tuple := info.(TupleTypeInfo)
 	switch v := value.(type) {
 	case unsetColumn:
