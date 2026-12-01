@@ -21,44 +21,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-          fetch-depth: 0
-
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: |
-            /home/runner/.cache/pip
-            /home/runner/.cache/uv
-          key: docs-cache-${{ runner.os }}-${{ hashFiles('docs/pyproject.toml', 'docs/Makefile') }}
-
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
-        with:
-          python-version: '3.12'
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
-      - run: make -C docs setupenv
-
-      - name: Test release selection
-        run: python3 -m unittest discover -s docs -p 'test_*.py'
-
-      - name: Check redirects
-        run: make -C docs check-redirects
-
-      - name: Build docs
-        id: docs-build
-        shell: bash
-        run: |
-          make -C docs test SPHINXOPTS="-j auto -w $RUNNER_TEMP/docs-warnings.log" \
-            2>&1 | tee "$RUNNER_TEMP/docs-build.log"
-
-      - name: Summarize docs diagnostics
-        if: always() && steps.docs-build.outcome != 'skipped'
-        uses: scylladb/sphinx-scylladb-theme/.github/actions/docs-report@ee13c40833531a57be3f4926d1f58cab1927817e
-        with:
-          build-outcome: ${{ steps.docs-build.outcome }}
+    uses: ./.github/workflows/docs.yml
+    with:
+      target: ${{ github.sha }}
+      package-pages: false
