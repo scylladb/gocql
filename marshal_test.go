@@ -1418,3 +1418,14 @@ func TestMarshalTupleNull(t *testing.T) {
 		}
 	}
 }
+
+func TestMarshalNestedTupleNull(t *testing.T) {
+	inner := TupleTypeInfo{NativeType: NativeType{proto: protoVersion4, typ: TypeTuple}, Elems: []TypeInfo{NativeType{proto: protoVersion4, typ: TypeInt}}}
+	outer := TupleTypeInfo{NativeType: NativeType{proto: protoVersion4, typ: TypeTuple}, Elems: []TypeInfo{inner}}
+	for _, value := range []any{struct{ V any }{}, [1]any{}, []any{nil}} {
+		data, err := Marshal(outer, value)
+		if err != nil || !reflect.DeepEqual(data, []byte{255, 255, 255, 255}) {
+			t.Errorf("Marshal(%T) = %v, %v; want null element", value, data, err)
+		}
+	}
+}
