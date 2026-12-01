@@ -26,6 +26,7 @@ type job struct {
 	Environment any
 	Steps       []struct {
 		Uses string
+		Run  string
 		With map[string]any
 	}
 }
@@ -112,6 +113,39 @@ func TestDocumentationValidationIsReadOnly(t *testing.T) {
 			j := w.Jobs[caller.job]
 			requireReadOnly(t, caller.file, w.Permissions)
 			requireReadOnly(t, caller.file+" job "+caller.job, j.Permissions)
+			if caller.file == "docs-pr.yml" {
+				// The PR reporter reads the inline build job's diagnostics.
+				// Validate its read-only contract without requiring a reusable job.
+				requireWorkflowPermissions(t, caller.file, w.Permissions, true, map[string]bool{})
+				if j.Uses != "" {
+					t.Fatalf("PR validation must keep its inline build job: %+v", j)
+				}
+				checkout, redirects, build := false, false, false
+				for _, step := range j.Steps {
+					if strings.HasPrefix(step.Uses, "actions/checkout@") {
+						checkout = true
+						if step.With["ref"] != caller.target || step.With["persist-credentials"] != false {
+							t.Errorf("PR validation must check its candidate without persisted credentials: %+v", step.With)
+						}
+					}
+					if strings.HasPrefix(step.Uses, "actions/upload-artifact@") || strings.HasPrefix(step.Uses, "actions/upload-pages-artifact@") {
+						t.Errorf("PR validation must not upload deployment artifacts: %s", step.Uses)
+					}
+					if step.Run == "make -C docs check-redirects" {
+						redirects = true
+					}
+					if strings.Contains(step.Run, "make -C docs test") {
+						build = true
+						if !redirects {
+							t.Error("PR validation must check redirects before building docs")
+						}
+					}
+				}
+				if !checkout || !redirects || !build {
+					t.Errorf("PR validation is missing checkout, redirect check, or docs build: checkout=%v redirects=%v build=%v", checkout, redirects, build)
+				}
+				return
+			}
 			requireWorkflowPermissions(t, "docs.yml", effectivePermissions(w.Permissions, j.Permissions), true, map[string]bool{})
 			if j.Uses != "./.github/workflows/docs.yml" || j.With["package-pages"] != false || j.With["target"] != caller.target {
 				t.Fatalf("validation must check its candidate with the read-only builder: %+v", j)
