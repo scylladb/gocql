@@ -489,3 +489,24 @@ func TestTupleBindMarkerNull(t *testing.T) {
 		})
 	}
 }
+
+func TestTupleBindMarkerNestedNull(t *testing.T) {
+	session := createSession(t)
+	defer session.Close()
+	table := testTableName(t)
+	if err := createTable(session, fmt.Sprintf("CREATE TABLE IF NOT EXISTS gocql_test.%s (id int PRIMARY KEY, coord frozen<tuple<frozen<tuple<int>>>>)", table)); err != nil {
+		t.Fatal(err)
+	}
+	for id, value := range []any{struct{ V any }{}, [1]any{}, []any{nil}} {
+		if err := session.Query(fmt.Sprintf("INSERT INTO %s (id, coord) VALUES (?, ?)", table), id, value).Exec(); err != nil {
+			t.Fatal(err)
+		}
+		var raw DirectUnmarshal
+		if err := session.Query(fmt.Sprintf("SELECT coord FROM %s WHERE id = ?", table), id).Scan(&raw); err != nil {
+			t.Fatal(err)
+		}
+		if raw != nil {
+			t.Fatalf("nested tuple = %v, want null", raw)
+		}
+	}
+}
