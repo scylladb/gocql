@@ -69,9 +69,24 @@ jobs:
       - name: Test release selection
         run: python3 -m unittest discover -s docs -p 'test_*.py'
 
+      # Historical release Makefiles may not define check-redirects.
+      - name: Check redirects
+        if: github.workflow == 'Docs / Build PR'
+        run: make -C docs check-redirects
+
       - name: Check one source tree
+        id: docs-build
         if: ${{ !inputs.package-pages && inputs.target != 'all' }}
-        run: make -C docs test
+        shell: bash
+        run: |
+          make -C docs test SPHINXOPTS="-j auto -w $RUNNER_TEMP/docs-warnings.log" \
+            2>&1 | tee "$RUNNER_TEMP/docs-build.log"
+
+      - name: Summarize docs diagnostics
+        if: always() && github.workflow == 'Docs / Build PR' && steps.docs-build.outcome != 'skipped'
+        uses: scylladb/sphinx-scylladb-theme/.github/actions/docs-report@da1649f30a8fba2a33bcc090de18a98625e94922
+        with:
+          build-outcome: ${{ steps.docs-build.outcome }}
 
       - name: Select published driver versions
         if: ${{ inputs.package-pages || inputs.target == 'all' }}
