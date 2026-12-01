@@ -457,3 +457,35 @@ func TestTupleBindMarker(t *testing.T) {
 		})
 	}
 }
+
+func TestTupleBindMarkerNull(t *testing.T) {
+	session := createSession(t)
+	defer session.Close()
+	table := testTableName(t)
+	if err := createTable(session, fmt.Sprintf("CREATE TABLE IF NOT EXISTS gocql_test.%s (id int PRIMARY KEY, coord frozen<tuple<int, int>>)", table)); err != nil {
+		t.Fatal(err)
+	}
+	insert := fmt.Sprintf("INSERT INTO %s (id, coord) VALUES (?, ?)", table)
+	for id, method := range []string{"query", "batch"} {
+		t.Run(method, func(t *testing.T) {
+			var err error
+			if method == "batch" {
+				batch := session.NewBatch(LoggedBatch)
+				batch.Query(insert, id, nil)
+				err = session.ExecuteBatch(batch)
+			} else {
+				err = session.Query(insert, id, nil).Exec()
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			var x, y *int
+			if err := session.Query(fmt.Sprintf("SELECT coord FROM %s WHERE id = ?", table), id).Scan(&x, &y); err != nil {
+				t.Fatal(err)
+			}
+			if x != nil || y != nil {
+				t.Fatalf("read tuple (%v, %v), want null", x, y)
+			}
+		})
+	}
+}
