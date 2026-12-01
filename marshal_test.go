@@ -1405,3 +1405,27 @@ func TestUnmarshalMapReflect_OversizedCount_RejectedBeforeAlloc(t *testing.T) {
 		t.Fatalf("expected dst to remain nil, got %#v", dst)
 	}
 }
+
+func TestMarshalTupleNull(t *testing.T) {
+	info := TupleTypeInfo{
+		NativeType: NativeType{proto: protoVersion4, typ: TypeTuple},
+		Elems:      []TypeInfo{NativeType{proto: protoVersion4, typ: TypeInt}, NativeType{proto: protoVersion4, typ: TypeInt}},
+	}
+	for _, value := range []any{nil, (*[]any)(nil)} {
+		data, err := Marshal(info, value)
+		if err != nil || data != nil {
+			t.Fatalf("Marshal(%#v) = %v, %v; want CQL null", value, data, err)
+		}
+	}
+}
+
+func TestMarshalNestedTupleNull(t *testing.T) {
+	inner := TupleTypeInfo{NativeType: NativeType{proto: protoVersion4, typ: TypeTuple}, Elems: []TypeInfo{NativeType{proto: protoVersion4, typ: TypeInt}}}
+	outer := TupleTypeInfo{NativeType: NativeType{proto: protoVersion4, typ: TypeTuple}, Elems: []TypeInfo{inner}}
+	for _, value := range []any{struct{ V any }{}, [1]any{}, []any{nil}} {
+		data, err := Marshal(outer, value)
+		if err != nil || !reflect.DeepEqual(data, []byte{255, 255, 255, 255}) {
+			t.Errorf("Marshal(%T) = %v, %v; want null element", value, data, err)
+		}
+	}
+}
