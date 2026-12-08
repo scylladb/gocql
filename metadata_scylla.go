@@ -414,13 +414,25 @@ func (c *cowKeyspaceMetadataMap) removeKeyspace(keyspaceName string) {
 // concurrent readers and writers of the same KeyspaceMetadata.
 // Returns false if the keyspace was not found (no update applied).
 func (c *cowKeyspaceMetadataMap) updateKeyspace(keyspaceName string, fn func(ks *KeyspaceMetadata)) bool {
+	found, _ := c.updateKeyspaceFrom(keyspaceName, nil, fn)
+	return found
+}
+
+// updateKeyspaceFrom is updateKeyspace that, when expected is non-nil, applies
+// fn only if expected is still the published snapshot. Every publication swaps
+// the pointer, so a mismatch means a newer refresh landed and the caller's
+// queries may be obsolete.
+func (c *cowKeyspaceMetadataMap) updateKeyspaceFrom(keyspaceName string, expected *KeyspaceMetadata, fn func(ks *KeyspaceMetadata)) (found, applied bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	m := c.get()
 	ks, ok := m[keyspaceName]
 	if !ok || ks == nil {
-		return false
+		return false, false
+	}
+	if expected != nil && ks != expected {
+		return true, false
 	}
 
 	cloned := ks.Clone()
@@ -429,7 +441,7 @@ func (c *cowKeyspaceMetadataMap) updateKeyspace(keyspaceName string, fn func(ks 
 	newM := maps.Clone(m)
 	newM[keyspaceName] = cloned
 	c.keyspaceMap.Store(&newM)
-	return true
+	return true, true
 }
 
 const (
@@ -850,57 +862,78 @@ func (s *metadataDescriber) refreshKeyspaceSchema(keyspaceName string) error {
 	return nil
 }
 
+// refreshTableSchemaAttempts bounds retries when a concurrent refresh
+// republishes the keyspace while a table lookup finds the table missing.
+const refreshTableSchemaAttempts = 3
+
 func (s *metadataDescriber) refreshTableSchema(keyspaceName, tableName string) error {
-	_, found := s.metadata.keyspaceMetadata.getKeyspace(keyspaceName)
-	if !found {
-		return s.deduplicatedRefreshKeyspace(keyspaceName)
-	}
-
-	// Perform network queries outside the lock.
-	tables, err := getTableMetadataByName(s.session, keyspaceName, tableName)
-	if err != nil {
-		return err
-	}
-
-	columns, err := getColumnMetadataByTable(s.session, keyspaceName, tableName)
-	if err != nil {
-		return err
-	}
-
-	indexes, err := getIndexMetadataByTable(s.session, keyspaceName, tableName)
-	if err != nil {
-		return err
-	}
-
-	views, err := getViewMetadataByTable(s.session, keyspaceName, tableName)
-	if err != nil {
-		return err
-	}
-
-	// Atomically clone-and-swap the keyspace metadata to avoid data races
-	// with concurrent readers.
-	dropped := false
-	applied := s.metadata.keyspaceMetadata.updateKeyspace(keyspaceName, func(ks *KeyspaceMetadata) {
-		if len(tables) == 0 {
-			ks.removeTable(tableName)
-			// removeTable clears the marker refreshAllSchema would use to drop these tablets.
-			dropped = !ks.hasRelation(tableName)
-		} else {
-			compileTableMetadata(ks, tables, columns, indexes, views)
-			if ks.tablesInvalidated != nil {
-				delete(ks.tablesInvalidated, tableName)
-			}
+	for attempt := 0; attempt < refreshTableSchemaAttempts; attempt++ {
+		base, found := s.metadata.keyspaceMetadata.getKeyspace(keyspaceName)
+		if !found {
+			return s.deduplicatedRefreshKeyspace(keyspaceName)
 		}
-	})
-	if !applied {
-		// Keyspace was removed between the initial check and the update.
-		// Fall back to a full keyspace refresh to recover.
-		return s.deduplicatedRefreshKeyspace(keyspaceName)
+
+		// Perform network queries outside the lock.
+		tables, err := getTableMetadataByName(s.session, keyspaceName, tableName)
+		if err != nil {
+			return err
+		}
+
+		columns, err := getColumnMetadataByTable(s.session, keyspaceName, tableName)
+		if err != nil {
+			return err
+		}
+
+		indexes, err := getIndexMetadataByTable(s.session, keyspaceName, tableName)
+		if err != nil {
+			return err
+		}
+
+		views, err := getViewMetadataByTable(s.session, keyspaceName, tableName)
+		if err != nil {
+			return err
+		}
+
+		// Atomically clone-and-swap the keyspace metadata to avoid data races
+		// with concurrent readers. An empty result evicts tablets, so it is only
+		// applied to the snapshot the queries started from; a table that
+		// reappeared in a newer publication must not lose its routes.
+		var expected *KeyspaceMetadata
+		if len(tables) == 0 {
+			expected = base
+		}
+		dropped := false
+		found, applied := s.metadata.keyspaceMetadata.updateKeyspaceFrom(keyspaceName, expected, func(ks *KeyspaceMetadata) {
+			if len(tables) == 0 {
+				ks.removeTableData(tableName)
+				// A stale view or index backing view can still carry the name. Keep the
+				// marker then, so refreshAllSchema reconciles it and drops the tablets.
+				dropped = !ks.hasRelation(tableName)
+				if dropped && ks.tablesInvalidated != nil {
+					delete(ks.tablesInvalidated, tableName)
+				}
+			} else {
+				compileTableMetadata(ks, tables, columns, indexes, views)
+				if ks.tablesInvalidated != nil {
+					delete(ks.tablesInvalidated, tableName)
+				}
+			}
+		})
+		if !found {
+			// Keyspace was removed between the initial check and the update.
+			// Fall back to a full keyspace refresh to recover.
+			return s.deduplicatedRefreshKeyspace(keyspaceName)
+		}
+		if !applied {
+			continue
+		}
+		if dropped {
+			s.RemoveTabletsWithTable(keyspaceName, tableName)
+		}
+		return nil
 	}
-	if dropped {
-		s.RemoveTabletsWithTable(keyspaceName, tableName)
-	}
-	return nil
+	// Publications kept racing the lookup; a full refresh is authoritative.
+	return s.deduplicatedRefreshKeyspace(keyspaceName)
 }
 
 // "compiles" derived information about keyspace, table, and column metadata
