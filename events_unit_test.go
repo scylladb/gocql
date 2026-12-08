@@ -333,6 +333,20 @@ func (m *schemaDataMock) querySystem(statement string, values ...any) *Iter {
 		return &Iter{}
 	}
 
+	if strings.HasPrefix(statement, "SELECT view_name FROM system_schema.views WHERE keyspace_name = ? AND view_name = ?") {
+		ksName, _ := values[0].(string)
+		viewName, _ := values[1].(string)
+		nameMeta := resultMetadata{columns: viewMeta.columns[:1], actualColCount: 1, colCount: 1}
+		for _, base := range m.knownKeyspaces[ksName] {
+			for _, v := range base.views {
+				if v.name == viewName {
+					return makeIter(nameMeta, marshalRow(nameMeta, []any{v.name}))
+				}
+			}
+		}
+		return &Iter{}
+	}
+
 	if strings.HasPrefix(statement, "SELECT * FROM system_schema.views WHERE keyspace_name = ?") {
 		ksName, _ := values[0].(string)
 		baseName := ""
