@@ -694,8 +694,7 @@ func TestMetadataEqualsNilHandling(t *testing.T) {
 }
 
 // TestTableMetadataEqualsEmptyAndZero covers the shapes a table can legitimately
-// have before any rows are compiled into it, which is when a schema refresh is
-// most likely to compare two of them.
+// have before any rows are compiled into it.
 func TestTableMetadataEqualsEmptyAndZero(t *testing.T) {
 	t.Parallel()
 
