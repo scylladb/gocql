@@ -24,7 +24,7 @@ require (
 	github.com/santhosh-tekuri/jsonschema/v6 v6.0.3
 	github.com/scylladb/gocql/lz4 v1.19.0
 	golang.org/x/net v0.58.0
-	golang.org/x/sync v0.22.0
+	golang.org/x/sync v0.25.0
 	gopkg.in/inf.v0 v0.9.1
 	sigs.k8s.io/yaml v1.6.0
 )
@@ -64,4 +64,4 @@ retract (
 	v1.8.0 // tag from kiwicom/gocql added by mistake to scylladb/gocql
 )
 
-go 1.25.0
+go 1.26.0
