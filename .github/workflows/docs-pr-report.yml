@@ -22,4 +22,4 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Update docs build comment
-        uses: scylladb/sphinx-scylladb-theme/.github/actions/docs-report@da1649f30a8fba2a33bcc090de18a98625e94922
+        uses: scylladb/sphinx-scylladb-theme/.github/actions/docs-report@3337ac1c9f42f7a9b221915823ec442ef073bfc9
