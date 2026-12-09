@@ -112,6 +112,8 @@ jobs:
     with:
       target: ${{ needs.preflight.outputs.resolved_sha }}
       package-pages: false
+      # Release retries can select historical dependency locks.
+      python-version: '3.12'
 
   publication-gate:
     name: Final publication gate

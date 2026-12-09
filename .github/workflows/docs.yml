@@ -1,7 +1,7 @@
 # Copyright (C) 2026 ScyllaDB
 name: Docs / Build
 
-on:
+"on":
   workflow_call:
     inputs:
       target:
@@ -12,6 +12,11 @@ on:
         description: Build the complete site and upload its Pages artifact for deployment.
         required: true
         type: boolean
+      python-version:
+        description: Python interpreter; use 3.12 for candidate locks that predate Python 3.15.
+        required: false
+        type: string
+        default: '3.15'
 
 permissions:
   contents: read
@@ -62,7 +67,7 @@ jobs:
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
-          python-version: '3.15'
+          python-version: ${{ inputs.python-version }}
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
       - run: make -C docs setupenv
 
