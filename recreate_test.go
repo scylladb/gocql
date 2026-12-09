@@ -63,7 +63,9 @@ func TestRecreateSchema(t *testing.T) {
 			Name:          "Table",
 			FixedKeyspace: "gocqlx_table",
 			Input:         "testdata/recreate/table.cql",
-			Golden:        "testdata/recreate/table_golden.cql",
+			// Cassandra uses class where Scylla requires sstable_compression.
+			CassandraInput: "testdata/recreate/table_cassandra.cql",
+			Golden:         "testdata/recreate/table_golden.cql",
 		},
 		{
 			Name:            "Materialized Views",
