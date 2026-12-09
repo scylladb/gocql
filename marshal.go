@@ -1494,6 +1494,9 @@ func unmarshalInet(data []byte, value any) error {
 }
 
 func marshalTuple(info TypeInfo, value any) ([]byte, error) {
+	if value == nil {
+		return nil, nil
+	}
 	tuple := info.(TupleTypeInfo)
 	switch v := value.(type) {
 	case unsetColumn:
@@ -1537,7 +1540,7 @@ func marshalTuple(info TypeInfo, value any) ([]byte, error) {
 		for i, elem := range tuple.Elems {
 			field := rv.Field(i)
 
-			if field.Kind() == reflect.Ptr && field.IsNil() {
+			if (field.Kind() == reflect.Ptr || field.Kind() == reflect.Interface) && field.IsNil() {
 				buf = appendIntNeg1(buf)
 				continue
 			}
@@ -1563,7 +1566,7 @@ func marshalTuple(info TypeInfo, value any) ([]byte, error) {
 		for i, elem := range tuple.Elems {
 			item := rv.Index(i)
 
-			if item.Kind() == reflect.Ptr && item.IsNil() {
+			if (item.Kind() == reflect.Ptr || item.Kind() == reflect.Interface) && item.IsNil() {
 				buf = appendIntNeg1(buf)
 				continue
 			}
