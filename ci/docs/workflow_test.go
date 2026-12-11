@@ -13,8 +13,50 @@ import (
 )
 
 type workflow struct {
+	On map[string]struct {
+		Inputs map[string]struct {
+			Default any
+			Type    string
+		}
+	} `json:"on"`
 	Permissions map[string]string
 	Jobs        map[string]job
+}
+
+func TestDocumentationInterpreters(t *testing.T) {
+	w := readWorkflow(t, "docs.yml")
+	input := w.On["workflow_call"].Inputs["python-version"]
+	if input.Type != "string" || input.Default != "3.15" {
+		t.Fatalf("current documentation must default to Python 3.15: %+v", input)
+	}
+	setups := 0
+	for _, step := range w.Jobs["build"].Steps {
+		if strings.HasPrefix(step.Uses, "actions/setup-python@") {
+			setups++
+			if step.With["python-version"] != "${{ inputs.python-version }}" {
+				t.Errorf("interpreter must use its own input, independently of packaging: %+v", step.With)
+			}
+		}
+	}
+	if setups != 1 {
+		t.Fatalf("builder has %d Python setup steps, want 1", setups)
+	}
+	for _, caller := range []struct{ file, job, version string }{
+		{"docs-pr.yml", "build", "3.15"},
+		{"docs-publish.yml", "build", "3.15"},
+		{"release.yml", "docs-precheck", "3.12"},
+	} {
+		t.Run(caller.file, func(t *testing.T) {
+			j := readWorkflow(t, caller.file).Jobs[caller.job]
+			version := j.With["python-version"]
+			if version == nil {
+				version = input.Default
+			}
+			if version != caller.version {
+				t.Errorf("%s interpreter = %v, want %s", caller.job, version, caller.version)
+			}
+		})
+	}
 }
 
 type job struct {

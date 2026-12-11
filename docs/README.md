@@ -4,6 +4,8 @@
 
 [Docs / Build](../.github/workflows/docs.yml) checks documentation with a read-only token. Set `package-pages: false` to check the selected source, or `package-pages: true` to build the complete site and upload the `github-pages` artifact. This workflow does not deploy.
 
+The `python-version` input defaults to `3.15` for current PR checks and site publication. The Release workflow sets it to `3.12` for candidate prechecks because release retries can select historical commits whose dependency locks predate Python 3.15. Interpreter selection is independent of artifact packaging.
+
 [Docs / Build and publish](../.github/workflows/docs-publish.yml) builds that artifact and then calls [Docs / Deploy](../.github/workflows/docs-deploy.yml) to deploy it. Both the master/manual Docs / Publish caller and the release publishing job use this workflow with Pages and OIDC write permissions. PR and release-candidate validation call the read-only builder directly.
 
 | `target` | Check (`package-pages: false`) | Build and publish (`docs-publish.yml`) |

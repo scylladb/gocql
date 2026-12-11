@@ -63,7 +63,9 @@ func TestRecreateSchema(t *testing.T) {
 			Name:          "Table",
 			FixedKeyspace: "gocqlx_table",
 			Input:         "testdata/recreate/table.cql",
-			Golden:        "testdata/recreate/table_golden.cql",
+			// Cassandra uses class where Scylla requires sstable_compression.
+			CassandraInput: "testdata/recreate/table_cassandra.cql",
+			Golden:         "testdata/recreate/table_golden.cql",
 		},
 		{
 			Name:            "Materialized Views",
@@ -138,19 +140,10 @@ func TestRecreateSchema(t *testing.T) {
 			for _, q := range queries {
 				qr := session.Query(q, nil)
 				err = qr.Exec()
+				qr.Release()
 				if err != nil {
 					break
 				}
-				qr.Release()
-			}
-
-			err = session.AwaitSchemaAgreement(context.Background())
-			if err != nil {
-				t.Fatal("failed to await for schema agreement", err)
-			}
-			err = session.metadataDescriber.refreshKeyspaceSchema(ks)
-			if err != nil {
-				t.Fatal("failed to read schema for keyspace", err)
 			}
 
 			if tabletsAutoEnabled && test.FailWithTablets {
@@ -163,6 +156,15 @@ func TestRecreateSchema(t *testing.T) {
 				}
 			} else if err != nil {
 				t.Fatal("invalid input query", err)
+			}
+
+			err = session.AwaitSchemaAgreement(context.Background())
+			if err != nil {
+				t.Fatal("failed to await for schema agreement", err)
+			}
+			err = session.metadataDescriber.refreshKeyspaceSchema(ks)
+			if err != nil {
+				t.Fatal("failed to read schema for keyspace", err)
 			}
 
 			km, err := session.KeyspaceMetadata(ks)
