@@ -189,6 +189,10 @@ jobs:
     env:
       CASSANDRA_VERSION: ${{ matrix.version }}
       GH_TOKEN: ${{ github.token }}
+      # "-" makes bin/cassandra skip its search for libjemalloc and not preload it.
+      # The search runs `find` over the library directories, so on a fresh runner
+      # it can delay the start of the first node.
+      CASSANDRA_LIBJEMALLOC: '-'
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
