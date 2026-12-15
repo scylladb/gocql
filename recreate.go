@@ -498,7 +498,10 @@ var keyspaceCQLTemplate = template.Must(template.New("keyspace").
 	// Single-line, always-explicit durable_writes to match what DESCRIBE KEYSPACE
 	// returns from Cassandra/Scylla, so this fallback stays consistent with the
 	// server-echoed CreateStmts path in ToCQL.
-	Parse(`CREATE KEYSPACE {{ ident .Name }} WITH replication = {'class': {{ escape ( fixStrategy .StrategyClass) }}{{ range $key, $value := .StrategyOptions }}, {{ escape $key }}: {{ escape $value }}{{ end }}} AND durable_writes = {{ .DurableWrites }};
+	Parse(`CREATE KEYSPACE {{ ident .Name }} WITH replication = {'class': {{ escape ( fixStrategy .StrategyClass) }}{{ range $key, $value := .StrategyOptions }}, {{ escape $key }}: {{ escape $value }}{{ end }}} AND durable_writes = {{ .DurableWrites }}
+{{- if .Tablets }} AND tablets = {
+{{- $sep := "" }}
+{{- range $key, $value := .Tablets }}{{ $sep }}{{ escape $key }}: {{ escape $value }}{{ $sep = ", " }}{{ end }}}{{ end }};
 `))
 
 func (ks *KeyspaceMetadata) keyspaceToCQL(w io.Writer) error {
@@ -538,7 +541,8 @@ func (h toCQLHelpers) bodyLiteral(body string) string {
 }
 
 // escape renders a CQL literal for a value whose type is not known until it
-// arrives -- a keyspace strategy option, which the metadata carries as any.
+// arrives -- a keyspace replication or tablets option, which the metadata
+// carries as any.
 //
 // An unhandled type is an error rather than the empty string it used to
 // render as: the caller writes "key = " and then nothing, which is a syntax
@@ -547,8 +551,8 @@ func (h toCQLHelpers) bodyLiteral(body string) string {
 // []byte is one of those unhandled types. It used to be returned verbatim,
 // because the table options were rendered by marshalling maps to JSON and
 // needed the result inserted as-is; those render as CQL directly now, and the
-// only caller left is the replication map, where inserting bytes unquoted
-// lets a value close the map and add options of its own.
+// remaining callers render replication and tablets maps, where inserting bytes
+// unquoted lets a value close the map and add options of its own.
 func (h toCQLHelpers) escape(e any) (string, error) {
 	switch v := e.(type) {
 	case string:

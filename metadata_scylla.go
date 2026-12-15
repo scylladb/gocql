@@ -22,6 +22,11 @@ import (
 
 // schema metadata for a keyspace
 type KeyspaceMetadata struct {
+	// Tablets contains ScyllaDB's tablets options. The "enabled" key is a bool.
+	// When enabled, "initial" is an int; zero selects the server's default
+	// initial tablet count. The "initial" key is absent when disabled.
+	// Nil means the server does not expose tablets configuration.
+	Tablets                   map[string]any
 	StrategyOptions           map[string]any
 	Tables                    map[string]*TableMetadata
 	Functions                 map[string]*FunctionMetadata
@@ -52,6 +57,7 @@ func (ks *KeyspaceMetadata) Clone() *KeyspaceMetadata {
 		DurableWrites:             ks.DurableWrites,
 		StrategyClass:             ks.StrategyClass,
 		StrategyOptions:           maps.Clone(ks.StrategyOptions),
+		Tablets:                   maps.Clone(ks.Tablets),
 		Tables:                    maps.Clone(ks.Tables),
 		Functions:                 maps.Clone(ks.Functions),
 		Aggregates:                maps.Clone(ks.Aggregates),
@@ -1255,7 +1261,7 @@ func (s *metadataDescriber) refreshPartialKeyspaceSchema(keyspaceName string, sn
 	var keyspaceErr error
 	if s.session.useSystemSchema && fetchText {
 		g.Go(func() error {
-			_, keyspaceErr = getKeyspaceMetadata(s.session, keyspaceName)
+			_, keyspaceErr = getKeyspaceReplicationMetadata(s.session, keyspaceName)
 			return keyspaceErr
 		})
 	}
@@ -1617,8 +1623,20 @@ func componentColumnCountOfType(columns map[string]*ColumnMetadata, kind ColumnK
 	return maxComponentIndex + 1
 }
 
-// query for keyspace metadata in the system_schema.keyspaces
 func getKeyspaceMetadata(session *Session, keyspaceName string) (*KeyspaceMetadata, error) {
+	keyspace, err := getKeyspaceReplicationMetadata(session, keyspaceName)
+	if err != nil {
+		return nil, err
+	}
+	if err := getKeyspaceTablets(session, keyspace); err != nil {
+		return nil, err
+	}
+	return keyspace, nil
+}
+
+// Read replication and durability without fetching ScyllaDB tablets options.
+// Partial refreshes only need this query to detect a dropped keyspace.
+func getKeyspaceReplicationMetadata(session *Session, keyspaceName string) (*KeyspaceMetadata, error) {
 	if !session.useSystemSchema {
 		return nil, ErrKeyspaceDoesNotExist
 	}
@@ -1652,6 +1670,41 @@ func getKeyspaceMetadata(session *Session, keyspaceName string) (*KeyspaceMetada
 	}
 
 	return keyspace, nil
+}
+
+func getKeyspaceTablets(session *Session, keyspace *KeyspaceMetadata) error {
+	conn := session.control.getConn()
+	if conn == nil || !conn.conn.isScyllaConn() {
+		return nil
+	}
+
+	// SELECT * also works with older ScyllaDB schemas without initial_tablets.
+	// A null value, or no row, means this keyspace uses vnodes; zero enables
+	// tablets with the server's default initial count.
+	iter := session.control.querySystem(`SELECT * FROM system_schema.scylla_keyspaces WHERE keyspace_name = ?`, keyspace.Name)
+	hasTablets := false
+	for _, column := range iter.Columns() {
+		if column.Name == "initial_tablets" {
+			hasTablets = true
+			break
+		}
+	}
+	var initial *int
+	iter.MapScan(map[string]any{"initial_tablets": &initial})
+	if err := iter.Close(); err != nil {
+		if errFrame, ok := err.(frm.ErrorFrame); ok && errFrame.Code == ErrCodeInvalid {
+			// Older ScyllaDB versions do not have this table.
+			return nil
+		}
+		return fmt.Errorf("error querying keyspace tablets schema: %w", err)
+	}
+	if hasTablets {
+		keyspace.Tablets = map[string]any{"enabled": initial != nil && *initial >= 0}
+		if initial != nil && *initial >= 0 {
+			keyspace.Tablets["initial"] = *initial
+		}
+	}
+	return nil
 }
 
 // query for table metadata in the system_schema.tables, and system_schema.scylla_tables
