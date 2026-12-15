@@ -1448,3 +1448,38 @@ func TestMarshalNestedTupleNull(t *testing.T) {
 		}
 	}
 }
+
+func TestMarshalTupleNullComponents(t *testing.T) {
+	info := TupleTypeInfo{
+		NativeType: NativeType{proto: protoVersion4, typ: TypeTuple},
+		Elems:      []TypeInfo{NativeType{proto: protoVersion4, typ: TypeText}, NativeType{proto: protoVersion4, typ: TypeInt}},
+	}
+	null := []byte{255, 255, 255, 255, 0, 0, 0, 4, 0, 0, 0, 7}
+	empty := []byte{0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 7}
+	for _, test := range []struct {
+		name  string
+		value any
+		want  []byte
+	}{
+		{"typed nil", (*string)(nil), null},
+		{"custom null", DirectMarshal(nil), null},
+		{"empty string", "", empty},
+		{"custom empty", DirectMarshal([]byte{}), empty},
+	} {
+		for _, value := range []any{
+			[]any{test.value, 7},
+			[2]any{test.value, 7},
+			struct {
+				X any
+				Y int
+			}{test.value, 7},
+		} {
+			t.Run(fmt.Sprintf("%s/%T", test.name, value), func(t *testing.T) {
+				data, err := Marshal(info, value)
+				if err != nil || !bytes.Equal(data, test.want) {
+					t.Fatalf("Marshal(%#v) = %x, %v; want %x", value, data, err, test.want)
+				}
+			})
+		}
+	}
+}

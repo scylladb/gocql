@@ -510,3 +510,41 @@ func TestTupleBindMarkerNestedNull(t *testing.T) {
 		}
 	}
 }
+
+func TestTupleBindMarkerNullComponents(t *testing.T) {
+	session := createSession(t)
+	defer session.Close()
+	table := testTableName(t)
+	if err := createTable(session, fmt.Sprintf("CREATE TABLE IF NOT EXISTS gocql_test.%s (id int PRIMARY KEY, coord frozen<tuple<text, int>>)", table)); err != nil {
+		t.Fatal(err)
+	}
+	insert := fmt.Sprintf("INSERT INTO %s (id, coord) VALUES (?, ?)", table)
+	read := fmt.Sprintf("SELECT coord FROM %s WHERE id = ?", table)
+	for i, component := range []any{(*string)(nil), DirectMarshal(nil)} {
+		for j, method := range []string{"query", "batch"} {
+			t.Run(fmt.Sprintf("%d/%s", i, method), func(t *testing.T) {
+				id := 2*i + j
+				coord := []any{component, 7}
+				var err error
+				if method == "batch" {
+					batch := session.NewBatch(LoggedBatch)
+					batch.Query(insert, id, coord)
+					err = session.ExecuteBatch(batch)
+				} else {
+					err = session.Query(insert, id, coord).Exec()
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				var text *string
+				var number int
+				if err := session.Query(read, id).Scan(&text, &number); err != nil {
+					t.Fatal(err)
+				}
+				if text != nil || number != 7 {
+					t.Fatalf("read tuple (%v, %d), want (null, 7)", text, number)
+				}
+			})
+		}
+	}
+}
