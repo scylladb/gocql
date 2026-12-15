@@ -34,6 +34,7 @@ import (
 	"math/bits"
 	"reflect"
 	"runtime"
+	"slices"
 	"time"
 	"unsafe"
 
@@ -125,6 +126,7 @@ func (d *DirectUnmarshal) UnmarshalCQL(_ TypeInfo, data []byte) error {
 // nil is serialized as CQL null.
 // If value implements Marshaler, its MarshalCQL method is called to marshal the data.
 // If value is a pointer, the pointed-to value is marshaled.
+// Go maps are encoded in a deterministic order; slices and arrays retain their order.
 //
 // Supported conversions are as follows, other type combinations may be added in the future:
 //
@@ -783,12 +785,34 @@ func marshalList(info CollectionType, value any) ([]byte, error) {
 	case reflect.Map:
 		elem := t.Elem()
 		if elem.Kind() == reflect.Struct && elem.NumField() == 0 {
-			rkeys := rv.MapKeys()
-			keys := make([]any, len(rkeys))
-			for i := 0; i < len(keys); i++ {
-				keys[i] = rkeys[i].Interface()
+			buf := &bytes.Buffer{}
+			if err := writeCollectionSize(rv.Len(), buf); err != nil {
+				return nil, err
 			}
-			return marshalList(info, keys)
+			var entries [][2]int
+			if rv.Len() > 1 {
+				entries = make([][2]int, 0, rv.Len())
+			}
+			iter := rv.MapRange()
+			for iter.Next() {
+				item, err := Marshal(info.Elem, iter.Key().Interface())
+				if err != nil {
+					return nil, err
+				}
+				start := buf.Len()
+				itemLen := len(item)
+				if item == nil {
+					itemLen = -1
+				}
+				if err := writeCollectionSize(itemLen, buf); err != nil {
+					return nil, err
+				}
+				buf.Write(item)
+				if rv.Len() > 1 {
+					entries = append(entries, [2]int{start, buf.Len()})
+				}
+			}
+			return sortCollectionEntries(buf.Bytes(), entries), nil
 		}
 	}
 	return nil, marshalErrorf("can not marshal %T into %s", value, info)
@@ -1287,9 +1311,14 @@ func marshalMap(info CollectionType, value any) ([]byte, error) {
 		return nil, err
 	}
 
-	keys := rv.MapKeys()
-	for _, key := range keys {
-		item, err := Marshal(info.Key, key.Interface())
+	var entries [][2]int
+	if n > 1 {
+		entries = make([][2]int, 0, n)
+	}
+	iter := rv.MapRange()
+	for iter.Next() {
+		start := buf.Len()
+		item, err := Marshal(info.Key, iter.Key().Interface())
 		if err != nil {
 			return nil, err
 		}
@@ -1303,7 +1332,7 @@ func marshalMap(info CollectionType, value any) ([]byte, error) {
 		}
 		buf.Write(item)
 
-		item, err = Marshal(info.Elem, rv.MapIndex(key).Interface())
+		item, err = Marshal(info.Elem, iter.Value().Interface())
 		if err != nil {
 			return nil, err
 		}
@@ -1316,8 +1345,30 @@ func marshalMap(info CollectionType, value any) ([]byte, error) {
 			return nil, err
 		}
 		buf.Write(item)
+		if n > 1 {
+			entries = append(entries, [2]int{start, buf.Len()})
+		}
 	}
-	return buf.Bytes(), nil
+	return sortCollectionEntries(buf.Bytes(), entries), nil
+}
+
+// Go maps have no iteration order. Sort complete encoded entries so equivalent
+// maps and map-backed sets produce the same request bytes during record/replay.
+// Sorting after marshaling also covers custom and pointer keys, and keeps values
+// attached to their keys. Slice-backed lists and sets retain their input order.
+func sortCollectionEntries(data []byte, entries [][2]int) []byte {
+	compare := func(a, b [2]int) int { return bytes.Compare(data[a[0]:a[1]], data[b[0]:b[1]]) }
+	if slices.IsSortedFunc(entries, compare) {
+		return data
+	}
+	slices.SortFunc(entries, compare)
+	out := make([]byte, len(data))
+	copy(out, data[:4]) // collection count
+	offset := 4
+	for _, entry := range entries {
+		offset += copy(out[offset:], data[entry[0]:entry[1]])
+	}
+	return out
 }
 
 func unmarshalMap(info CollectionType, data []byte, value any) error {
