@@ -9,7 +9,7 @@ require (
 
 require (
 	github.com/google/uuid v1.6.0 // indirect
-	github.com/klauspost/compress v1.20.5 // indirect
+	github.com/klauspost/compress v1.21.0 // indirect
 	golang.org/x/sync v0.25.0 // indirect
 	gopkg.in/inf.v0 v0.9.1 // indirect
 )
