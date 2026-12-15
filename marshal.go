@@ -1569,9 +1569,7 @@ func marshalTuple(info TypeInfo, value any) ([]byte, error) {
 				return nil, err
 			}
 
-			n := len(data)
-			buf = appendInt(buf, int32(n))
-			buf = append(buf, data...)
+			buf = appendBytes(buf, data)
 		}
 
 		return buf, nil
@@ -1605,9 +1603,7 @@ func marshalTuple(info TypeInfo, value any) ([]byte, error) {
 				return nil, err
 			}
 
-			n := len(data)
-			buf = appendInt(buf, int32(n))
-			buf = append(buf, data...)
+			buf = appendBytes(buf, data)
 		}
 
 		return buf, nil
@@ -1631,9 +1627,7 @@ func marshalTuple(info TypeInfo, value any) ([]byte, error) {
 				return nil, err
 			}
 
-			n := len(data)
-			buf = appendInt(buf, int32(n))
-			buf = append(buf, data...)
+			buf = appendBytes(buf, data)
 		}
 
 		return buf, nil
