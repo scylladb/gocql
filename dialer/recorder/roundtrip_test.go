@@ -2,12 +2,15 @@ package recorder
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
+	"fmt"
 	"net"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/gocql/gocql"
 	"github.com/gocql/gocql/dialer"
 	"github.com/gocql/gocql/dialer/replayer"
 	"github.com/gocql/gocql/internal/segment"
@@ -67,6 +70,63 @@ type exchange struct {
 	// segmented reports whether these frames are on the wire as transport segments,
 	// which for the handshake frames they are not.
 	segmented bool
+}
+
+func TestUnorderedCollectionsReplay(t *testing.T) {
+	for _, proto := range []byte{3, 4, 5} {
+		for _, kind := range []gocql.Type{gocql.TypeMap, gocql.TypeSet} {
+			t.Run(fmt.Sprintf("v%d/%s", proto, kind), func(t *testing.T) {
+				text := gocql.NewNativeType(proto, gocql.TypeText)
+				info := gocql.CollectionType{NativeType: gocql.NewNativeType(proto, kind), Key: text, Elem: text}
+				var value any = map[string]string{"a": "one", "b": "two", "c": "three"}
+				if kind == gocql.TypeSet {
+					value = map[string]struct{}{"a": {}, "b": {}, "c": {}}
+				}
+				conversation := func() []exchange {
+					encoded, err := gocql.Marshal(info, value)
+					if err != nil {
+						t.Fatal(err)
+					}
+					bound := binary.BigEndian.AppendUint32(nil, uint32(len(encoded)))
+					bound = append(bound, encoded...)
+					execute := []byte{0, 1, 'p'} // prepared ID
+					if proto == 5 {
+						execute = append(execute, 0, 0)
+					} // result metadata ID
+					execute = append(execute, 0, 1) // consistency ONE
+					if proto == 5 {
+						execute = append(execute, 0, 0, 0)
+					}
+					execute = append(execute, 1, 0, 1) // VALUES flag, one value
+					execute = append(execute, bound...)
+					batch := []byte{0, 0, 1, 1, 0, 1, 'p', 0, 1} // one prepared statement, one value
+					batch = append(batch, bound...)
+					batch = append(batch, 0, 1, 0) // consistency ONE, no flags
+					if proto == 5 {
+						batch = append(batch, 0, 0, 0)
+					}
+					var conv []exchange
+					if proto == 5 {
+						conv = v5Conversation("")[:3]
+					}
+					for i, body := range [][]byte{execute, batch} {
+						op := []byte{0x0a, 0x0d}[i]
+						request := v5Frame(op, false, 0x100+i, body)
+						request[0] = proto
+						response := v5Frame(0x08, true, 0x100+i, []byte{0, 0, 0, 1})
+						response[0] = 0x80 | proto
+						conv = append(conv, exchange{request: request, response: response, segmented: proto == 5})
+					}
+					return conv
+				}
+				fname := filepath.Join(t.TempDir(), "conn")
+				recordConversation(t, fname, conversation(), nil)
+				for i := 0; i < 32; i++ {
+					replayConversation(t, fname, conversation(), nil)
+				}
+			})
+		}
+	}
 }
 
 // v5Conversation is a v5 connection from OPTIONS through to a couple of queries,
