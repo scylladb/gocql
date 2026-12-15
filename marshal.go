@@ -1545,6 +1545,10 @@ func marshalTuple(info TypeInfo, value any) ([]byte, error) {
 				continue
 			}
 
+			if !field.CanInterface() {
+				return nil, marshalErrorf("cannot marshal tuple field %s in %v: field is unexported", t.Field(i).Name, t)
+			}
+
 			data, err := Marshal(elem, field.Interface())
 			if err != nil {
 				return nil, err
