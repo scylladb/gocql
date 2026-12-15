@@ -4,7 +4,7 @@ name: Code coverage
 # the same ScyllaDB suite the main workflow already runs (twice) on every pull
 # request, and re-running it only to attach a cover profile was the most
 # expensive duplication in CI. The report and the Codecov baseline are produced
-# on pushes to master and on demand via workflow_dispatch. The Codecov statuses
+# on pushes to master, on native merge-queue entries and on demand via workflow_dispatch. The Codecov statuses
 # in codecov.yml are informational, so nothing gates a merge on a per-PR number;
 # if this workflow is a required branch-protection check, it must be removed
 # from that list, because a check that no longer runs on pull requests would
@@ -20,6 +20,10 @@ on:
       - .github/workflows/bench-tests.yml
       - .github/workflows/extended-ci-longevity-large-partitions-with-network-nemesis-1h-test.yml
   workflow_dispatch:
+  workflow_call:
+    secrets:
+      CODECOV_TOKEN:
+        required: false
 
 permissions:
   contents: read
@@ -28,12 +32,14 @@ jobs:
   coverage:
     name: Measure code coverage
     runs-on: ubuntu-latest
+    timeout-minutes: 150
     env:
       SCYLLA_VERSION: LATEST
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+          ref: ${{ github.sha }}
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
@@ -76,6 +82,10 @@ jobs:
       - name: Get scylla version
         id: scylla-version
         run: make resolve-scylla-version
+
+      - name: Require integration coverage for merge-queue entries
+        if: github.event_name == 'merge_group' && steps.scylla-version.outputs.value == 'NOT-FOUND'
+        run: exit 1
 
       # runner.arch is in this key to match the main workflow's ScyllaDB image
       # entry: without it, coverage and the integration lane each downloaded the

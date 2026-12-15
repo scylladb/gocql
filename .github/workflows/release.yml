@@ -1,7 +1,7 @@
-name: Release
-run-name: ${{ inputs.mode }} v${{ inputs.version }} @ ${{ inputs.target }}
+name: Release validation
+run-name: validate v${{ inputs.version }} @ ${{ inputs.target }}
 
-on:
+"on":
   workflow_dispatch:
     inputs:
       version:
@@ -13,16 +13,10 @@ on:
         required: true
         type: string
         default: master
-      mode:
-        description: Validate runs every gate without credentials; publish creates remote state
-        required: true
-        type: choice
-        default: validate
-        options: [validate, publish]
 
 concurrency:
-  group: gocql-release
-  cancel-in-progress: false
+  group: release-validation-${{ inputs.version }}-${{ inputs.target }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -61,10 +55,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_DISPATCH_REF: ${{ github.ref }}
-          RELEASE_MODE: ${{ inputs.mode }}
+          RELEASE_MODE: validate
           RELEASE_TARGET: ${{ inputs.target }}
           RELEASE_VERSION: ${{ inputs.version }}
-        run: $RUNNER_TEMP/release-helper preflight
+        run: '"$RUNNER_TEMP/release-helper" preflight'
 
   lint:
     name: Lint
@@ -84,6 +78,7 @@ jobs:
     with:
       target_commit: ${{ needs.preflight.outputs.resolved_sha }}
       arch: amd64,arm64
+      full-tests: true
 
   integration:
     name: Full Integration matrix
@@ -143,7 +138,6 @@ jobs:
           chmod +x "$RUNNER_TEMP/release-helper"
           "$RUNNER_TEMP/release-helper" gate
       - name: Record validation result
-        if: inputs.mode == 'validate'
         env:
           RELEASE_ACTION: ${{ steps.gate.outputs.release_action }}
           ROOT_TAG: ${{ needs.preflight.outputs.root_tag }}
@@ -158,52 +152,3 @@ jobs:
             echo "- Recovery actions: \`$RELEASE_ACTION\`"
             echo "- No credentials were loaded and no remote state was created."
           } >> "$GITHUB_STEP_SUMMARY"
-
-  publish:
-    name: Publish signed tag and GitHub Release
-    if: inputs.mode == 'publish'
-    needs: [preflight, lint, build, integration, publication-gate]
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    environment: release
-    permissions:
-      contents: write
-      issues: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-          ref: ${{ needs.preflight.outputs.resolved_sha }}
-      - name: Restore release controller from workflow revision
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: release-controller
-          path: ${{ runner.temp }}
-      - name: Configure Git authentication
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh auth setup-git
-      - name: Publish or complete release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
-          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
-          RELEASE_QUERY_TOKEN: ${{ github.token }}
-          RELEASE_TARGET_COMMIT: ${{ needs.preflight.outputs.resolved_sha }}
-          RELEASE_VERSION: ${{ inputs.version }}
-        run: |
-          chmod +x "$RUNNER_TEMP/release-helper"
-          "$RUNNER_TEMP/release-helper" publish
-
-  publish-docs:
-    name: Publish released docs
-    if: inputs.mode == 'publish'
-    needs: [preflight, publish]
-    uses: ./.github/workflows/docs-publish.yml
-    permissions:
-      contents: read
-      pages: write
-      id-token: write
-    with:
-      target: ${{ needs.preflight.outputs.root_tag }}

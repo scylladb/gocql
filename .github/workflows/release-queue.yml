@@ -1,0 +1,134 @@
+name: Release queue
+
+"on":
+  merge_group:
+    types: [checks_requested]
+    branches: [master]
+
+permissions:
+  contents: read
+  issues: read
+
+concurrency:
+  group: release-queue-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  release-notes:
+    uses: ./.github/workflows/label-release-notes.yml
+    permissions:
+      contents: read
+      pull-requests: write
+
+  candidate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      checks: read
+      pull-requests: read
+    outputs:
+      release: ${{ steps.candidate.outputs.release }}
+      version: ${{ steps.candidate.outputs.version }}
+      target: ${{ steps.candidate.outputs.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Inspect exact native queue candidate
+        id: candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 ci/release/native_queue.py queue --output "$RUNNER_TEMP/candidate"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-candidate
+          path: ${{ runner.temp }}/candidate
+          if-no-files-found: error
+          retention-days: 90
+
+  lint:
+    needs: candidate
+    if: needs.candidate.outputs.release == 'false'
+    uses: ./.github/workflows/lint.yml
+    with:
+      target_commit: ${{ needs.candidate.outputs.target }}
+
+  build:
+    needs: candidate
+    if: needs.candidate.outputs.release == 'false'
+    uses: ./.github/workflows/build.yml
+    with:
+      target_commit: ${{ needs.candidate.outputs.target }}
+      arch: amd64,arm64
+
+  integration:
+    needs: [candidate, lint]
+    if: needs.candidate.outputs.release == 'false'
+    uses: ./.github/workflows/integration.yml
+    with:
+      target_commit: ${{ needs.candidate.outputs.target }}
+      scylla_versions: LATEST,PRIOR,LTS-LATEST,LTS-PRIOR
+      cassandra_versions: 5-LATEST,4-LATEST
+      arch: amd64
+
+  coverage:
+    uses: ./.github/workflows/coverage.yml
+    secrets:
+      CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+  release-checks:
+    needs: candidate
+    if: needs.candidate.outputs.release == 'true'
+    uses: ./.github/workflows/release-checks.yml
+    with:
+      version: ${{ needs.candidate.outputs.version }}
+      target: ${{ needs.candidate.outputs.target }}
+
+  gate:
+    name: Release queue validation
+    needs: [candidate, lint, build, integration, coverage, release-checks, release-notes]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Require the appropriate queue checks
+        env:
+          CANDIDATE: ${{ needs.candidate.result }}
+          RELEASE: ${{ needs.candidate.outputs.release }}
+          LINT: ${{ needs.lint.result }}
+          BUILD: ${{ needs.build.result }}
+          INTEGRATION: ${{ needs.integration.result }}
+          COVERAGE: ${{ needs.coverage.result }}
+          RELEASE_CHECKS: ${{ needs.release-checks.result }}
+          RELEASE_NOTES: ${{ needs.release-notes.result }}
+        run: |
+          test "$CANDIDATE" = success
+          test "$COVERAGE" = success
+          test "$RELEASE_NOTES" = success
+          if [ "$RELEASE" = true ]; then
+            test "$RELEASE_CHECKS" = success
+          else
+            test "$RELEASE" = false
+            test "$LINT" = success
+            test "$BUILD" = success
+            test "$INTEGRATION" = success
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-candidate
+          path: ${{ runner.temp }}/candidate
+      - name: Retain successful queue result for publication
+        run: python3 ci/release/native_queue.py retain --input "$RUNNER_TEMP/candidate" --output "$RUNNER_TEMP/validated"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-validated
+          path: ${{ runner.temp }}/validated
+          if-no-files-found: error
+          retention-days: 90

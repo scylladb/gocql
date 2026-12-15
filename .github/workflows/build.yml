@@ -11,6 +11,11 @@ on:
         description: Comma-separated architectures (amd64,arm64)
         required: true
         type: string
+      full-tests:
+        description: Run root unit tests on every architecture for release candidates
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -73,10 +78,13 @@ jobs:
             tests/bench/go.sum
             go.sum
 
-      # release.yml is the only workflow_dispatch caller; releases keep the full
-      # root unit suite on arm64 too.
+      # Release PRs and queue entries keep the full root suite on arm64 too.
+      - name: Test release orchestration
+        if: matrix.arch == 'amd64' || inputs.full-tests
+        run: test ! -d ci/release || python3 -m unittest discover -s ci/release -p 'test_*.py'
+
       - name: Run unit tests
-        if: matrix.arch == 'amd64' || github.event_name == 'workflow_dispatch'
+        if: matrix.arch == 'amd64' || inputs.full-tests
         run: make test-unit
 
       # Elsewhere arm64 exists for the lz4 module's per-arch decode assembly, so it
@@ -86,5 +94,5 @@ jobs:
         run: make build
 
       - name: Run lz4 unit tests
-        if: matrix.arch == 'arm64' && github.event_name != 'workflow_dispatch'
+        if: matrix.arch == 'arm64' && !inputs.full-tests
         run: make test-lz4
