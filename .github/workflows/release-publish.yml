@@ -1,0 +1,117 @@
+name: Release publication
+
+"on":
+  workflow_run:
+    workflows: [Release queue]
+    types: [completed]
+
+permissions:
+  contents: read
+  actions: read
+
+# Publication must survive an upload failure and must not replace pending runs.
+concurrency:
+  group: gocql-release
+  queue: max
+  cancel-in-progress: false
+
+jobs:
+  handoff:
+    name: Verify queue producer and wait for landing
+    if: >-
+      github.repository == 'scylladb/gocql' &&
+      github.event.workflow_run.event == 'merge_group' &&
+      github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      release: ${{ steps.landing.outputs.release }}
+      target: ${{ steps.landing.outputs.target }}
+      version: ${{ steps.landing.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify exact producer, retained source and first-parent landing
+        id: landing
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 ci/release/native_queue.py handoff --output "$RUNNER_TEMP/landed"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: steps.landing.outputs.release == 'true'
+        with:
+          name: release-landed
+          path: ${{ runner.temp }}/landed
+          if-no-files-found: error
+          retention-days: 90
+
+  publish:
+    name: Publish signed module tags and GitHub Releases
+    needs: handoff
+    if: needs.handoff.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: release
+    permissions:
+      contents: write
+      issues: read
+      actions: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+      - name: Build trusted default-branch release controller
+        run: go build -trimpath -o "$RUNNER_TEMP/release-helper" ./ci/release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-landed
+          path: ${{ runner.temp }}/landed
+      - name: Reverify the original producer and landed tree on every retry
+        id: candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 ci/release/native_queue.py publish-input --input "$RUNNER_TEMP/landed"
+      - name: Configure Git authentication
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh auth setup-git
+      - name: Recheck modules, blockers and immutable remote state
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_DISPATCH_REF: refs/heads/master
+          RELEASE_MODE: validate
+          RELEASE_TARGET: ${{ steps.candidate.outputs.target }}
+          RELEASE_VERSION: ${{ steps.candidate.outputs.version }}
+        run: '"$RUNNER_TEMP/release-helper" preflight'
+      - name: Publish or complete the paired release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_QUERY_TOKEN: ${{ github.token }}
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+          RELEASE_TARGET_COMMIT: ${{ steps.candidate.outputs.target }}
+          RELEASE_VERSION: ${{ steps.candidate.outputs.version }}
+        run: '"$RUNNER_TEMP/release-helper" publish'
+
+  publish-docs:
+    name: Publish released docs
+    needs: [handoff, publish]
+    uses: ./.github/workflows/docs-publish.yml
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    with:
+      target: v${{ needs.handoff.outputs.version }}

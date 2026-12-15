@@ -23,7 +23,7 @@ func main() {
 }
 func run(ctx context.Context, args []string, runner commandRunner) error {
 	if len(args) != 1 {
-		return fmt.Errorf("usage: go run ./ci/release <preflight|gate|publish>")
+		return fmt.Errorf("usage: go run ./ci/release <preflight|validate-source|gate|publish>")
 	}
 	env := environment{
 		version: os.Getenv("RELEASE_VERSION"), target: os.Getenv("RELEASE_TARGET_COMMIT"),
@@ -41,6 +41,26 @@ func run(ctx context.Context, args []string, runner commandRunner) error {
 	switch args[0] {
 	case "preflight":
 		return preflight(ctx, runner, env, candidates)
+	case "validate-source":
+		if err := validateSHA(env.target); err != nil {
+			return err
+		}
+		current, err := (gitRepository{runner: runner}).resolve(ctx, "HEAD")
+		if err != nil {
+			return fmt.Errorf("resolve source checkout: %w", err)
+		}
+		if !strings.EqualFold(current, env.target) {
+			return fmt.Errorf("source checkout must match candidate %s (got %s)", env.target, current)
+		}
+		api, err := newGitHubAPI(env.apiURL, env.repository, env.apiToken)
+		if err != nil {
+			return err
+		}
+		if err := checkBlockers(ctx, api); err != nil {
+			return err
+		}
+		env.mode = "validate"
+		return validateSource(ctx, runner, env, candidates, api, current)
 	case "gate":
 		if err := validateSHA(env.target); err != nil {
 			return err
@@ -87,6 +107,11 @@ func preflight(ctx context.Context, runner commandRunner, env environment, candi
 	if err != nil {
 		return err
 	}
+	return validateSource(ctx, runner, env, candidates, api, resolved)
+}
+
+func validateSource(ctx context.Context, runner commandRunner, env environment, candidates []candidate, api releaseAPI, resolved string) error {
+	repo := gitRepository{runner: runner}
 	for _, c := range candidates {
 		if err := validateModuleFile(c); err != nil {
 			return err

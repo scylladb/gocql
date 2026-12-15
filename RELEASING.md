@@ -1,113 +1,174 @@
 # Releasing gocql
 
-Releases are published only by the manually dispatched **Release** workflow. Do not create release tags or GitHub Releases by hand. A Go module becomes public when its tag is pushed, so an incorrectly tagged version cannot be unpublished.
+Releases use a metadata-only pull request and GitHub's native merge queue. The
+queue validates the exact proposed source tree. Publication starts automatically
+only after that tree lands on `master`. This follows the
+[Python driver's release flow](https://github.com/scylladb/python-driver/blob/c5eb02193a1cb620ead97ab84ff8340f23a2bc13/scripts/release/README.md),
+adapted to Go modules and the existing paired root/LZ4 publisher.
 
-See [`ci/release/README.md`](ci/release/README.md) for the release controller's high-level logic, state machine, and trust boundaries.
+Do not create release tags or GitHub Releases by hand. Go proxies and checksum
+databases cache published versions: never move, replace or delete a published
+tag. Correct mistakes with a new version and, if needed, a later `retract`.
 
-## One-time repository setup
+## Deploy the pipeline and enable the queue
 
-Create GitHub Actions environment `release`. Configure no required reviewer. Limit deployment branches and tags to `master`. Add:
+Merge the workflow/tooling PR before changing the repository's required checks.
+Deploying this pipeline introduces `ci/release/version` at the existing release
+version; that deployment is an ordinary queue entry and does not publish.
 
-- Secret `GPG_PRIVATE_KEY`: armored private key matching `ci/release/release-signing-key.asc`
-- Secret `GPG_PASSPHRASE`: signing-key passphrase, if the private key is protected. Leave empty for the unprotected publisher key.
+Then configure `master` using the same native queue settings as the Python driver:
 
-The publish job grants its built-in `GITHUB_TOKEN` `contents: write` and `issues: read`. Keep the repository's Actions settings and tag rules compatible with that token; a tag ruleset that blocks GitHub Actions from creating release tags will stop publication.
+- One build entry and one merge entry at a time.
+- `REBASE` merges and `ALLGREEN` grouping.
+- Check response timeout of 360 minutes, with at least 240 required by the audit.
+- Required check **Release queue validation**, restricted to GitHub Actions
+  (app ID `15368`). Both PR CI and the queue report this name.
+- Preserve existing pull-request reviews, approval-after-last-push, resolved
+  review threads, linear history, deletion protection and administrator policies.
 
-Committed trusted fingerprint: `71A6 D227 11CD B7C2 446D 21CF BF4B F97A 8D4D F1AA`. Key rotation must update public-key file and fingerprint in reviewed PR before environment secret changes.
-
-## Prepare candidate
-
-1. Complete content-readiness checklist [#1068](https://github.com/scylladb/gocql/issues/1068). Workflow does not replace it.
-2. Resolve every open `release-blocker`. Workflow checks before CI and immediately before publication. API/parsing errors stop release.
-3. Merge release changes to `master`.
-4. Update concrete root replacement in README.md to candidate `v1.x.y`; workflow requires match. The same version is released for root and LZ4.
-5. If the tip commit changes `.github/workflows/`, merge a release-preparation commit that changes only non-workflow files before tagging. GitHub rejected the `v1.20.0` tag push when its target was a workflow-changing commit, even with `contents: write`; Java Driver's release tags point to a release commit without workflow changes.
-6. Choose target `master` or a full 40-character SHA reachable from `master`. `master` is fetched and resolved once during preflight; every later job uses that immutable SHA. Other branches, abbreviated SHAs, and non-ancestors are rejected.
-
-Release-control code and trusted public-key material come from the workflow revision on `master`, not from the candidate commit. The controller is built once and passed to later jobs as a short-lived workflow artifact. This permits releasing an older reachable commit without trusting or requiring release scripts in that commit.
-
-Version input: bare canonical v1 SemVer, e.g. `1.20.0` or `1.20.0-rc.1`. No leading `v`. v2+, build metadata, leading zeroes, unsafe tag characters rejected. Both modules remain v1 paths without `/v2`; major release needs separate path/workflow change.
-
-Published Go versions and source commits are immutable. Proxies/checksum databases cache tags immediately. Never move, replace, delete published tag. Correct with new version; add `retract` later if needed.
-
-## Validate
-
-Open **Actions → Release → Run workflow**, select `master`, enter:
-
-- `version`: bare candidate for both modules
-- `target`: `master` or a full SHA
-- `mode`: `validate`
-
-Validation performs target, both module, README, blocker, recovery-state, full Build, and candidate documentation build gates (all configured ScyllaDB and Cassandra integration combinations run on both amd64 and arm64). It also runs the [GoCQL driver matrix](https://github.com/scylladb/gocql-driver-matrix) against upstream gocql on Scylla `LATEST` and the candidate commit on Scylla `LATEST`, `PRIOR`, `LTS-LATEST`, and `LTS-PRIOR`. The candidate version selects the matrix's patches and ignore rules; add version-specific files there when the previous version's files do not apply. Validation never enters `release` environment, receives no signing credentials, or creates a tag/Release. Run summary shows requested target, resolved SHA, both tags, release types, Latest behavior, and recovery actions. Confirm resolved SHA appears in every checkout.
-
-Mappings:
-
-- `root`: module `github.com/gocql/gocql`, tag/title `v<version>`.
-- `lz4`: module `github.com/scylladb/gocql/lz4`, tag `lz4/v<version>`, title `lz4 v<version>`.
-
-Gate test: temporary open `release-blocker` issue must stop validation. Remove label/close issue afterward; never bypass.
-
-## Publish
-
-Dispatch again from `master` with the same version and set `mode: publish`. To reproduce a validated candidate after `master` moves, copy resolved SHA from validation summary into `target`; do not enter `master`. Serialized workflow reruns every check, the full Build matrix, the candidate docs build, and the GoCQL driver matrix before entering `release` environment.
-
-Actions run names include mode, shared version, and requested target, making validation and publication runs distinguishable in history.
-
-The publish command uses GitHub's generated notes, which read `.github/release.yml` and omit PRs labeled `omit-from-release-notes`. The merge workflow adds that label when every changed file is documentation, tests, CI, or workflow configuration. Mixed PRs remain in the notes. To recheck an older merged PR, manually run **Label support-only release changes** with its PR number.
-
-Equivalent CLI dispatches reduce form-entry mistakes:
+The settings audit reads GitHub and prints the two required rule definitions
+when configuration is missing. It never changes rules:
 
 ```sh
-gh workflow run release.yml --ref master \
-  -f version=1.20.0 -f target=master \
-  -f mode=validate
-
-# Copy resolved SHA from validation summary.
-TARGET_SHA=0123456789abcdef0123456789abcdef01234567
-gh workflow run release.yml --ref master \
-  -f version=1.20.0 -f target="$TARGET_SHA" \
-  -f mode=publish
+GITHUB_REPOSITORY=scylladb/gocql python3 ci/release/check_settings.py
 ```
 
-Production uses its built-in `GITHUB_TOKEN`, imports promoter key, checks primary fingerprint, then publishes and verifies LZ4 before root. Both signed annotated tags point to the validated SHA. Each GitHub Release uses generated notes from its module's preceding tag and `--verify-tag`. Stable root releases become Latest. Root prereleases and all LZ4 releases use `latest=false`.
+The `release` environment must allow only `master`, where the trusted publication
+workflow runs. Queue and PR refs must not receive release credentials. Keep no
+required reviewer or wait timer on that environment. Its secrets are:
 
-Verify:
+- `GPG_PRIVATE_KEY`: armored private key matching `ci/release/release-signing-key.asc`.
+- `GPG_PASSPHRASE`: passphrase, or empty for the unprotected publisher key.
+
+Trusted fingerprint: `71A6 D227 11CD B7C2 446D 21CF BF4B F97A 8D4D F1AA`.
+Rotate the committed public certificate/fingerprint through review before changing
+the environment secret. The publisher uses its built-in `GITHUB_TOKEN` for tags
+and Releases. Tag rules must allow it to create both release tag patterns.
+
+If Actions event policies restrict bookkeeping workflows, permit
+`label-release-notes.yml` to run through `workflow_call` on `merge_group` events,
+in addition to its existing closed-PR and manual recovery events. Only that
+queue job receives pull-request label-write permission.
+
+## Prepare a release PR
+
+1. Complete readiness checklist [#1068](https://github.com/scylladb/gocql/issues/1068).
+   Resolve all open `release-blocker` issues. Automation checks blockers but does
+   not replace the content checklist.
+2. Merge all driver, CI, documentation and release-tooling changes through
+   ordinary reviewed PRs first. A release PR contains version metadata only.
+3. Start `release/VERSION` from current `master` and prepare both modules:
+
+   ```sh
+   git switch -c release/1.21.0 origin/master
+   python3 ci/release/native_queue.py prepare --version 1.21.0
+   git add ci/release/version README.md docs/source/quick-start.md
+   git commit -m 'Prepare v1.21.0 release'
+   ```
+
+4. Open the PR against `master`. Keep exactly one metadata commit. The only
+   permitted changes are those generated in the three files above; code,
+   workflows, symlinks, executable metadata and unrelated prose are rejected.
+5. Wait for **Release PR validation** and normal PR checks, obtain the required
+   independent approval, then enqueue the PR through GitHub's merge queue.
+
+Versions are bare canonical v1 SemVer (`1.21.0`, `1.21.0-rc.1`), without a leading
+`v`, build metadata or leading zeroes. Versions must increase. Both modules retain
+v1 paths; a v2 release needs a separately reviewed module-path migration.
+
+The root continues to require its existing published LZ4 version during release
+preparation. Do not pin a version whose LZ4 tag does not exist yet. If converting
+an older preparation PR, regenerate it with the tracking file and
+`release/VERSION` branch instead of merging its examples independently.
+
+## Validation and publication
+
+**Release PR** checks the prepared metadata and the exact PR merge candidate.
+It runs root and LZ4 unit tests on amd64 and arm64, linting, the full ScyllaDB and
+Cassandra matrix on both architectures, the external GoCQL driver compatibility
+matrix, release helper tests and the candidate documentation build.
+
+**Release queue** validates GitHub's actual `merge_group` SHA. It requires a
+single upstream release PR, its unchanged head and a successful GitHub Actions
+**Release PR validation** on that head. It compares the PR merge tree with the
+actual queue tree and repeats the complete release checks there. Ordinary queue
+entries retain the build and full amd64 integration checks. Every queue entry
+runs integration coverage and release-note classification before the required
+**Release queue validation** gate can pass.
+
+Validation jobs never enter the `release` environment or receive signing keys.
+A successful queue run retains its result and, for a release, the source Git
+bundle and identities for 90 days. Source identity includes producer run/attempt,
+base SHA, queue SHA/tree, source PR/head and prepared version.
+
+**Release publication** starts only from a successful upstream **Release queue**
+`workflow_run`. Trusted default-branch code verifies the producer workflow path,
+event, repository, SHA, attempt and exact retained artifact. It waits for the
+source PR to merge and for `master`'s first-parent history after the queue base
+to contain the recorded landed commit with the exact tested tree. This supports
+rebase merges that change commit SHAs. Removed entries, wrong trees and unlanded
+candidates cannot publish. No job pushes a source branch or queue ref.
+
+After landing, the trusted Go controller rechecks module metadata, blockers and
+remote state, then publishes and verifies LZ4 before root:
+
+| Module | Module path | Signed annotated tag | Release title |
+| --- | --- | --- | --- |
+| Root | `github.com/gocql/gocql` | `v<version>` | `v<version>` |
+| LZ4 | `github.com/scylladb/gocql/lz4` | `lz4/v<version>` | `lz4 v<version>` |
+
+Both tags point to the landed metadata commit, whose tree was validated by the
+queue. Requiring one metadata-only commit also avoids the workflow-changing tag
+push rejected during the previous release. Stable root releases become Latest;
+root prereleases and all LZ4 releases use `latest=false`. GitHub generates notes
+from each module's preceding tag and omits support-only PRs classified by the
+queue. The existing closed-PR classifier and manual backfill remain available.
+
+After both module Releases are verified, the separate docs workflow builds and
+publishes the site. Publication and Pages deployment use non-cancelling queues;
+validation can cancel superseded runs. The publisher does not run candidate
+release scripts with signing credentials.
+
+## Recovery and verification
+
+Use **Re-run failed jobs** in the original **Release publication** run. The
+handoff has a 30-minute job timeout, including a 25-minute landing poll. If GitHub
+lands the tree later, retry the original handoff. Successful ordinary queue runs
+finish publication without entering the release environment.
+
+Every publication retry revalidates the original producer and landed source.
+Each module resumes from its verified remote state:
+
+- Missing tag and Release: create the signed tag and Release.
+- Correct signed tag at the exact landed SHA, missing Release: create the Release.
+- Matching verified tag and Release: succeed without recreating either.
+
+Wrong targets, lightweight/untrusted tags, signature failures, conflicting
+Release metadata, API/parsing failures and expired/missing artifacts stop the
+pipeline. Never repair an uncertain public state by moving a tag or substituting
+a fresh queue artifact. Inspect the original run and remote state first.
+
+Verify both tag signatures and their landed commit, for example:
 
 ```sh
 git fetch --tags origin
-git cat-file -t v1.20.0
-git rev-list -n 1 v1.20.0
-git tag --verify v1.20.0
+git cat-file -t v1.21.0
+git rev-list -n 1 v1.21.0
+git tag --verify v1.21.0
+# Repeat for lz4/v1.21.0.
 ```
 
-Repeat for `lz4/v1.20.0`. Object type must be `tag`; resolved commit must match requested SHA; signature must identify committed fingerprint.
-
-Before publication, the read-only docs builder checks the candidate with
-`package-pages: false`. After both GitHub Releases are published and verified,
-the separate docs publishing workflow builds the complete Pages artifact and
-deploys the new version to GitHub Pages.
-The Pages build selects published root releases for the version menu and points `/stable` at the highest stable
-version. The pre-publication docs gate builds the candidate source; the Pages
-build runs only after the release tag and GitHub Release exist. A failed Pages
-deployment can be retried by rerunning the same release inputs without moving
-or recreating either tag.
-
-## Retries and partial publication
-
-Rerun identical inputs after transient failure. Each module independently resumes from its verified state; LZ4 completes before root starts:
-
-- No tag/Release: create signed tag, push, create Release.
-- Correct signed tag at exact SHA, no Release: create Release only.
-- Correct tag and matching Release: verify and succeed without mutation.
-
-Workflow fails closed for Release without tag, wrong target, lightweight/untrusted/unverified tag, conflicting title/prerelease metadata, a new release with wrong Latest behavior, or Git/GitHub/parsing failure. A historical stable root release remains valid after a newer stable release supersedes it as Latest. Never repair by moving/deleting tag. Investigate; if public state may exist, issue new version.
-
-Release-control jobs time out after 20 minutes, build jobs after 45 minutes, docs build jobs after 60 minutes, driver integration jobs after 180 minutes, and local integration jobs after 120 minutes. A stuck run therefore cannot hold the globally serialized release queue indefinitely.
+**Release validation** remains manually dispatchable for read-only checks of
+`master` or a full historical SHA reachable from it. It cannot publish, enter the
+release environment or receive signing credentials. There is no manual
+publication dispatch in the permanent pipeline.
 
 ## LZ4 pin follow-up
 
-The root release keeps its existing, resolvable LZ4 requirement. Its local `replace` makes the Build matrix test the LZ4 source being released, but consumers still resolve the version pinned in the root `go.mod`. Check compatibility with that pinned version before publication. After both releases succeed, open a PR updating root `go.mod` and every LZ4 README version, then run `make fix-go-mod-drift` and `make check`. The new tag must exist before the pin changes; consumers cannot resolve an untagged version. The next root release will carry the updated pin.
+After both releases succeed, open an ordinary PR updating root `go.mod` and every
+LZ4 README version, then run `make fix-go-mod-drift` and `make check`. The new tag
+must exist before this pin changes; the next root release carries that pin.
 
-## Break glass
-
-Ruleset change/disable is production-impacting break glass, never release shortcut. Require explicit repository-owner approval in public tracking issue recording reason, actor, tag patterns, time window. Preserve repository/organization audit logs. Restore ruleset and rerun both maintainer probes immediately. Document every remote mutation and final tag/Release state. Blocker gates, immutable-tag rule, signature and SHA checks still apply.
+Ruleset disablement is never a release shortcut. Any break-glass change requires
+explicit repository-owner approval in a public tracking issue, with reason,
+actor, tag patterns and time window, preserved audit logs and prompt restoration.

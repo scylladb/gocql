@@ -1,0 +1,95 @@
+name: Release candidate checks
+
+"on":
+  workflow_call:
+    inputs:
+      version:
+        required: true
+        type: string
+      target:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  issues: read
+
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.target }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+      - name: Check exact source, modules, blockers and existing release state
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ inputs.version }}
+          RELEASE_TARGET_COMMIT: ${{ inputs.target }}
+        run: |
+          go test -race ./ci/release ./ci/docs
+          python3 -m unittest discover -s ci/release -p 'test_*.py'
+          go run ./ci/release validate-source
+
+  lint:
+    needs: preflight
+    uses: ./.github/workflows/lint.yml
+    with:
+      target_commit: ${{ inputs.target }}
+
+  build:
+    needs: preflight
+    uses: ./.github/workflows/build.yml
+    with:
+      target_commit: ${{ inputs.target }}
+      arch: amd64,arm64
+      full-tests: true
+
+  integration:
+    needs: [preflight, lint]
+    uses: ./.github/workflows/integration.yml
+    with:
+      target_commit: ${{ inputs.target }}
+      scylla_versions: LATEST,PRIOR,LTS-LATEST,LTS-PRIOR
+      cassandra_versions: 5-LATEST,4-LATEST
+      arch: amd64,arm64
+
+  driver-matrix:
+    needs: preflight
+    uses: scylladb/gocql-driver-matrix/.github/workflows/driver-integration-matrix.yml@master
+    with:
+      driver_ref: ${{ inputs.target }}
+      driver_version: ${{ inputs.version }}
+
+  docs-precheck:
+    needs: preflight
+    uses: ./.github/workflows/docs.yml
+    with:
+      target: ${{ inputs.target }}
+      package-pages: false
+
+  gate:
+    needs: [preflight, lint, build, integration, driver-matrix, docs-precheck]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.target }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+      - name: Recheck blockers and remote release state after validation
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ inputs.version }}
+          RELEASE_TARGET_COMMIT: ${{ inputs.target }}
+        run: go run ./ci/release gate

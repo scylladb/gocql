@@ -1,0 +1,53 @@
+name: Release PR
+
+"on":
+  pull_request:
+    types: [opened, synchronize, reopened]
+    branches: [master]
+
+permissions:
+  contents: read
+  issues: read
+
+concurrency:
+  group: release-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  candidate:
+    if: startsWith(github.head_ref, 'release/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      version: ${{ steps.candidate.outputs.version }}
+      target: ${{ steps.candidate.outputs.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate metadata-only PR using trusted base helpers
+        id: candidate
+        run: python3 ci/release/native_queue.py pr
+
+  checks:
+    needs: candidate
+    uses: ./.github/workflows/release-checks.yml
+    with:
+      version: ${{ needs.candidate.outputs.version }}
+      target: ${{ needs.candidate.outputs.target }}
+
+  validation:
+    name: Release PR validation
+    needs: [candidate, checks]
+    if: always() && startsWith(github.head_ref, 'release/')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require all release checks
+        env:
+          CANDIDATE: ${{ needs.candidate.result }}
+          CHECKS: ${{ needs.checks.result }}
+        run: |
+          test "$CANDIDATE" = success
+          test "$CHECKS" = success

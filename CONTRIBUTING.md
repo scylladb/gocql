@@ -83,8 +83,8 @@ carries the guard even though the `duration` type has been served over v4 since 
 
 #### Releasing the lz4 Module
 
-The `lz4` sub-module is released with the parent from one workflow dispatch, using the same
-version and commit. Go still requires a separate tag with its directory prefix (`lz4/vX.Y.Z`).
+The `lz4` sub-module is released with the parent after a metadata-only release PR passes
+GitHub's native merge queue, using the same version and landed commit. See `RELEASING.md`. Go still requires a separate tag with its directory prefix (`lz4/vX.Y.Z`).
 The root module's currently pinned LZ4 version is written down in four places, and
 `check-lz4-pin` verifies three of them:
 

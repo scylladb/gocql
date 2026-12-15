@@ -12,6 +12,11 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: gocql-docs-pages
+  queue: max
+  cancel-in-progress: false
+
 jobs:
   build:
     uses: ./.github/workflows/docs.yml

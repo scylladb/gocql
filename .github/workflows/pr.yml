@@ -39,7 +39,7 @@ jobs:
       arch: amd64
 
   gate:
-    name: Integration gate
+    name: Release queue validation
     if: always()
     needs: [lint, build, integration]
     runs-on: ubuntu-latest

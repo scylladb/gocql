@@ -45,6 +45,7 @@ func TestDocumentationInterpreters(t *testing.T) {
 		{"docs-pr.yml", "build", "3.15"},
 		{"docs-publish.yml", "build", "3.15"},
 		{"release.yml", "docs-precheck", "3.12"},
+		{"release-checks.yml", "docs-precheck", "3.15"},
 	} {
 		t.Run(caller.file, func(t *testing.T) {
 			j := readWorkflow(t, caller.file).Jobs[caller.job]
@@ -148,6 +149,7 @@ func TestDocumentationValidationIsReadOnly(t *testing.T) {
 	for _, caller := range []struct{ file, job, target string }{
 		{"docs-pr.yml", "build", "${{ github.sha }}"},
 		{"release.yml", "docs-precheck", "${{ needs.preflight.outputs.resolved_sha }}"},
+		{"release-checks.yml", "docs-precheck", "${{ inputs.target }}"},
 	} {
 		t.Run(caller.file, func(t *testing.T) {
 			w := readWorkflow(t, caller.file)
@@ -165,7 +167,7 @@ func TestDocumentationValidationIsReadOnly(t *testing.T) {
 func TestDocumentationPublishingCallers(t *testing.T) {
 	for _, caller := range []struct{ file, job, target string }{
 		{"docs-pages.yml", "publish", "${{ needs.select-target.outputs.target }}"},
-		{"release.yml", "publish-docs", "${{ needs.preflight.outputs.root_tag }}"},
+		{"release-publish.yml", "publish-docs", "v${{ needs.handoff.outputs.version }}"},
 	} {
 		t.Run(caller.file, func(t *testing.T) {
 			j := readWorkflow(t, caller.file).Jobs[caller.job]
@@ -177,9 +179,9 @@ func TestDocumentationPublishingCallers(t *testing.T) {
 				t.Errorf("publishing permissions = %v, want %v", j.Permissions, want)
 			}
 			requireWorkflowPermissions(t, "docs-publish.yml", j.Permissions, false, map[string]bool{})
-			if caller.file == "release.yml" {
-				if j.If != "inputs.mode == 'publish'" || !reflect.DeepEqual(j.Needs, []any{"preflight", "publish"}) {
-					t.Errorf("release docs must wait for publication and stay disabled in validate mode: %+v", j)
+			if caller.file == "release-publish.yml" {
+				if j.If != "" || !reflect.DeepEqual(j.Needs, []any{"handoff", "publish"}) {
+					t.Errorf("release docs must wait for verified queue landing and publication: %+v", j)
 				}
 			}
 		})
