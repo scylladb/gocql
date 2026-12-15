@@ -1419,6 +1419,25 @@ func TestMarshalTupleNull(t *testing.T) {
 	}
 }
 
+func TestMarshalTupleUnexportedFields(t *testing.T) {
+	info := TupleTypeInfo{
+		NativeType: NativeType{proto: protoVersion4, typ: TypeTuple},
+		Elems:      []TypeInfo{NativeType{proto: protoVersion4, typ: TypeInt}, NativeType{proto: protoVersion4, typ: TypeInt}},
+	}
+	for _, value := range []any{
+		struct{ x, y int }{12, -34},
+		struct {
+			X int
+			y int
+		}{12, -34},
+	} {
+		data, err := Marshal(info, value)
+		if err == nil || !strings.Contains(err.Error(), "unexported") || data != nil {
+			t.Errorf("Marshal(%T) = %v, %v; want an unexported-field error and no data", value, data, err)
+		}
+	}
+}
+
 func TestMarshalNestedTupleNull(t *testing.T) {
 	inner := TupleTypeInfo{NativeType: NativeType{proto: protoVersion4, typ: TypeTuple}, Elems: []TypeInfo{NativeType{proto: protoVersion4, typ: TypeInt}}}
 	outer := TupleTypeInfo{NativeType: NativeType{proto: protoVersion4, typ: TypeTuple}, Elems: []TypeInfo{inner}}
