@@ -30,6 +30,7 @@ package gocql
 import (
 	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -545,6 +546,27 @@ func TestTupleBindMarkerNullComponents(t *testing.T) {
 					t.Fatalf("read tuple (%v, %d), want (null, 7)", text, number)
 				}
 			})
+		}
+	}
+}
+
+func TestTupleBindMarkerBatchArgumentCount(t *testing.T) {
+	session := createSession(t, func(cluster *ClusterConfig) {
+		cluster.PoolConfig.HostSelectionPolicy = TokenAwareHostPolicy(RoundRobinHostPolicy())
+	})
+	defer session.Close()
+	table := testTableName(t)
+	if err := createTable(session, fmt.Sprintf("CREATE TABLE %s (id int PRIMARY KEY, coord frozen<tuple<int, int>>)", table)); err != nil {
+		t.Fatal(err)
+	}
+	insert := fmt.Sprintf("INSERT INTO %s (id, coord) VALUES (?, ?)", table)
+	for _, args := range [][]any{nil, {1}, {1, []any{2, 3}, 4}} {
+		batch := session.NewBatch(LoggedBatch)
+		batch.Query(insert, args...)
+		err := session.ExecuteBatch(batch)
+		want := fmt.Sprintf("expected 2 values send got %d", len(args))
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("batch with %d args: %v; want %q", len(args), err, want)
 		}
 	}
 }
