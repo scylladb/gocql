@@ -1462,8 +1462,12 @@ func TestMarshalTupleNullComponents(t *testing.T) {
 		want  []byte
 	}{
 		{"typed nil", (*string)(nil), null},
+		{"nil unset pointer", (*unsetColumn)(nil), null},
+		{"custom null pointer", new(DirectMarshal), null},
+		{"nil bytes", []byte(nil), null},
 		{"custom null", DirectMarshal(nil), null},
 		{"empty string", "", empty},
+		{"empty bytes", []byte{}, empty},
 		{"custom empty", DirectMarshal([]byte{}), empty},
 	} {
 		for _, value := range []any{
@@ -1480,6 +1484,46 @@ func TestMarshalTupleNullComponents(t *testing.T) {
 					t.Fatalf("Marshal(%#v) = %x, %v; want %x", value, data, err, test.want)
 				}
 			})
+		}
+	}
+}
+
+func TestMarshalTupleNilEncoderOutput(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		typ   TypeInfo
+		value any
+	}{
+		{"nil blob", NativeType{proto: protoVersion4, typ: TypeBlob}, []byte(nil)},
+		{"empty int string", NativeType{proto: protoVersion4, typ: TypeInt}, ""},
+		{"nil list", CollectionType{NativeType: NativeType{proto: protoVersion4, typ: TypeList}, Elem: NativeType{proto: protoVersion4, typ: TypeInt}}, []int(nil)},
+	} {
+		info := TupleTypeInfo{NativeType: NativeType{proto: protoVersion4, typ: TypeTuple}, Elems: []TypeInfo{test.typ}}
+		for _, value := range []any{[]any{test.value}, [1]any{test.value}, struct{ V any }{test.value}} {
+			t.Run(fmt.Sprintf("%s/%T", test.name, value), func(t *testing.T) {
+				data, err := Marshal(info, value)
+				if err != nil || !bytes.Equal(data, []byte{255, 255, 255, 255}) {
+					t.Fatalf("Marshal(%#v) = %x, %v; want null component", value, data, err)
+				}
+			})
+		}
+	}
+}
+
+func TestMarshalTupleUnsetComponents(t *testing.T) {
+	info := TupleTypeInfo{
+		NativeType: NativeType{proto: protoVersion4, typ: TypeTuple},
+		Elems:      []TypeInfo{NativeType{proto: protoVersion4, typ: TypeInt}, NativeType{proto: protoVersion4, typ: TypeInt}},
+	}
+	unsetPtr := &UnsetValue
+	for _, unset := range []any{UnsetValue, unsetPtr, &unsetPtr} {
+		for _, components := range [][2]any{{unset, 7}, {7, unset}} {
+			for _, value := range []any{components[:], components, struct{ X, Y any }{components[0], components[1]}} {
+				data, err := Marshal(info, value)
+				if err == nil || !strings.Contains(err.Error(), "UnsetValue") || data != nil {
+					t.Errorf("Marshal(%#v) = %x, %v; want unset error and no data", value, data, err)
+				}
+			}
 		}
 	}
 }
