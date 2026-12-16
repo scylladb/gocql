@@ -1564,7 +1564,7 @@ func marshalTuple(info TypeInfo, value any) ([]byte, error) {
 				continue
 			}
 
-			data, err := Marshal(tuple.Elems[i], elem)
+			data, err := marshalTupleElement(tuple.Elems[i], elem)
 			if err != nil {
 				return nil, err
 			}
@@ -1598,7 +1598,7 @@ func marshalTuple(info TypeInfo, value any) ([]byte, error) {
 				return nil, marshalErrorf("cannot marshal tuple field %s in %v: field is unexported", t.Field(i).Name, t)
 			}
 
-			data, err := Marshal(elem, field.Interface())
+			data, err := marshalTupleElement(elem, field.Interface())
 			if err != nil {
 				return nil, err
 			}
@@ -1622,7 +1622,7 @@ func marshalTuple(info TypeInfo, value any) ([]byte, error) {
 				continue
 			}
 
-			data, err := Marshal(elem, item.Interface())
+			data, err := marshalTupleElement(elem, item.Interface())
 			if err != nil {
 				return nil, err
 			}
@@ -1634,6 +1634,22 @@ func marshalTuple(info TypeInfo, value any) ([]byte, error) {
 	}
 
 	return nil, marshalErrorf("cannot marshal %T into %s", value, tuple)
+}
+
+func marshalTupleElement(info TypeInfo, value any) ([]byte, error) {
+	for {
+		if _, ok := value.(unsetColumn); ok {
+			return nil, marshalErrorf("Invalid request: UnsetValue is unsupported for tuple elements")
+		}
+		rv := reflect.ValueOf(value)
+		if rv.Kind() != reflect.Ptr || rv.IsNil() {
+			return Marshal(info, value)
+		}
+		if _, ok := value.(Marshaler); ok {
+			return Marshal(info, value)
+		}
+		value = rv.Elem().Interface()
+	}
 }
 
 // readBytes reads one [bytes] value off the front of p and returns it with the
