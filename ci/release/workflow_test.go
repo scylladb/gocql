@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"sigs.k8s.io/yaml"
+	"github.com/gocql/gocql/internal/yaml"
 )
 
 type releaseWorkflow struct {

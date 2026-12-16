@@ -16,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	"sigs.k8s.io/yaml"
+	"github.com/gocql/gocql/internal/yaml"
 
 	"github.com/gocql/gocql"
 	"github.com/gocql/gocql/scyllacloud"
