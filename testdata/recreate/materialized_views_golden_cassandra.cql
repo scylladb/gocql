@@ -22,7 +22,7 @@ CREATE TABLE gocqlx_mv.mv_buildings (
 CREATE MATERIALIZED VIEW gocqlx_mv.mv_building_by_city AS
     SELECT city, name, built, meters
     FROM gocqlx_mv.mv_buildings
-    WHERE city IS NOT null
+    WHERE city IS NOT null AND name IS NOT null
     PRIMARY KEY (city, name)
     WITH CLUSTERING ORDER BY (name ASC)
     AND bloom_filter_fp_chance = 0.01
