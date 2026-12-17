@@ -31,6 +31,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"unsafe"
 )
 
 // --- Pool infrastructure tests ---
@@ -881,5 +882,369 @@ func TestMarshalCollection_FirstElementErrorBeforePresize(t *testing.T) {
 				t.Fatalf("allocated %d bytes before the first element failed", grown)
 			}
 		})
+	}
+}
+
+// --- marshalOutputPool tests ---
+
+func TestGetMarshalOutputFresh(t *testing.T) {
+	buf := getMarshalOutput(64)
+	if len(buf) != 64 {
+		t.Fatalf("expected len 64, got %d", len(buf))
+	}
+	if cap(buf) < 64 {
+		t.Fatalf("expected cap >= 64, got %d", cap(buf))
+	}
+}
+
+func TestGetMarshalOutputFromPool(t *testing.T) {
+	// A buffer that went into the pool must come back for a request it can serve.
+	// Pool.Get may legally decline, so retry rather than depend on one probe.
+	// Each attempt puts a fresh buffer once: one whose Get missed may still be
+	// pooled, and putting it again would let two later outputs share it.
+	for i := 0; i < poolRetryAttempts; i++ {
+		orig := make([]byte, 0, 2*marshalOutputMinPooled)
+		putMarshalOutput(orig)
+		buf := getMarshalOutput(marshalOutputMinPooled)
+		if len(buf) != marshalOutputMinPooled {
+			t.Fatalf("expected len %d, got %d", marshalOutputMinPooled, len(buf))
+		}
+		if unsafe.SliceData(buf) == unsafe.SliceData(orig) {
+			return
+		}
+	}
+	t.Fatal("pool never handed back the buffer put into it")
+}
+
+func TestGetMarshalOutputPoolTooSmall(t *testing.T) {
+	// A pooled buffer too small for the request must not be returned.
+	small := make([]byte, 0, marshalOutputMinPooled)
+	marshalOutputPool.Put(small)
+
+	want := 4 * marshalOutputMinPooled
+	buf := getMarshalOutput(want)
+	if len(buf) != want {
+		t.Fatalf("expected len %d, got %d", want, len(buf))
+	}
+}
+
+// A pooled buffer more than twice the request must not serve it: the result can
+// outlive the query (direct Marshal callers), and would pin the excess capacity.
+func TestGetMarshalOutputSkipsOversizedPooledBuffer(t *testing.T) {
+	for i := 0; i < poolRetryAttempts; i++ {
+		big := make([]byte, 0, marshalBufMaxCap) // fresh each time: getMarshalOutput re-pools a skipped buffer
+		marshalOutputPool.Put(big)
+		got := getMarshalOutput(marshalOutputMinPooled)
+		if unsafe.SliceData(got) == unsafe.SliceData(big) {
+			t.Fatal("a small request was served from a much larger pooled buffer")
+		}
+		if cap(got) > 2*marshalOutputMinPooled {
+			t.Fatalf("cap %d exceeds twice the request", cap(got))
+		}
+	}
+}
+
+// Outputs below marshalOutputMinPooled bypass the pool in both directions: the
+// pool round trip costs more than the allocation it would save.
+func TestMarshalOutputSmallBypassesPool(t *testing.T) {
+	for i := 0; i < poolRetryAttempts; i++ {
+		big := make([]byte, 0, 2*marshalOutputMinPooled) // fresh each time; see TestGetMarshalOutputFromPool
+		marshalOutputPool.Put(big)
+		if got := getMarshalOutput(marshalOutputMinPooled - 1); unsafe.SliceData(got) == unsafe.SliceData(big) {
+			t.Fatal("a small request was served from the pool")
+		}
+	}
+
+	for i := 0; i < poolRetryAttempts; i++ {
+		small := make([]byte, marshalOutputMinPooled-1)
+		putMarshalOutput(small)
+		if got := marshalOutputPool.Get(); got != nil && unsafe.SliceData(got.([]byte)) == unsafe.SliceData(small) {
+			t.Fatal("a small buffer was accepted into the pool")
+		}
+	}
+}
+
+func TestPutMarshalOutputNil(t *testing.T) {
+	// Should not panic.
+	putMarshalOutput(nil)
+}
+
+func TestPutMarshalOutputOversized(t *testing.T) {
+	for i := 0; i < poolRetryAttempts; i++ {
+		huge := make([]byte, marshalBufMaxCap+1)
+		putMarshalOutput(huge)
+		if got := marshalOutputPool.Get(); got != nil && unsafe.SliceData(got.([]byte)) == unsafe.SliceData(huge) {
+			t.Fatal("an oversized buffer was accepted into the pool")
+		}
+	}
+}
+
+// An output released with putMarshalOutput serves a later, smaller request that
+// it fits within twice of, at the requested length.
+func TestMarshalOutputPoolRoundTrip(t *testing.T) {
+	const want = marshalOutputMinPooled + 1
+	for i := 0; i < poolRetryAttempts; i++ {
+		buf := getMarshalOutput(2 * marshalOutputMinPooled)
+		putMarshalOutput(buf) // once per attempt; see TestGetMarshalOutputFromPool
+		buf2 := getMarshalOutput(want)
+		if len(buf2) != want {
+			t.Fatalf("expected len %d, got %d", want, len(buf2))
+		}
+		if unsafe.SliceData(buf2) == unsafe.SliceData(buf) {
+			return
+		}
+	}
+	t.Fatal("a released output was never reused")
+}
+
+func TestPooledMarshalType(t *testing.T) {
+	tests := []struct {
+		name   string
+		info   TypeInfo
+		expect bool
+	}{
+		// Vectors with pooled subtypes.
+		{"vector<float>", VectorType{Dimensions: 3, SubType: NativeType{proto: protoVersion4, typ: TypeFloat}}, true},
+		{"vector<double>", VectorType{Dimensions: 3, SubType: NativeType{proto: protoVersion4, typ: TypeDouble}}, true},
+		{"vector<int>", VectorType{Dimensions: 3, SubType: NativeType{proto: protoVersion4, typ: TypeInt}}, true},
+		{"vector<bigint>", VectorType{Dimensions: 3, SubType: NativeType{proto: protoVersion4, typ: TypeBigInt}}, true},
+		{"vector<timestamp>", VectorType{Dimensions: 3, SubType: NativeType{proto: protoVersion4, typ: TypeTimestamp}}, true},
+		{"vector<counter>", VectorType{Dimensions: 3, SubType: NativeType{proto: protoVersion4, typ: TypeCounter}}, true},
+		{"vector<uuid>", VectorType{Dimensions: 3, SubType: NativeType{proto: protoVersion4, typ: TypeUUID}}, true},
+		{"vector<timeuuid>", VectorType{Dimensions: 3, SubType: NativeType{proto: protoVersion4, typ: TypeTimeUUID}}, true},
+
+		// Vectors with non-pooled subtypes.
+		{"vector<text>", VectorType{Dimensions: 3, SubType: NativeType{proto: protoVersion4, typ: TypeVarchar}}, false},
+		{"vector<blob>", VectorType{Dimensions: 3, SubType: NativeType{proto: protoVersion4, typ: TypeBlob}}, false},
+		{"vector<boolean>", VectorType{Dimensions: 3, SubType: NativeType{proto: protoVersion4, typ: TypeBoolean}}, false},
+
+		// Lists/sets with pooled elem types.
+		{"list<float>", CollectionType{NativeType: NativeType{proto: protoVersion4, typ: TypeList}, Elem: NativeType{proto: protoVersion4, typ: TypeFloat}}, true},
+		{"list<double>", CollectionType{NativeType: NativeType{proto: protoVersion4, typ: TypeList}, Elem: NativeType{proto: protoVersion4, typ: TypeDouble}}, true},
+		{"list<int>", CollectionType{NativeType: NativeType{proto: protoVersion4, typ: TypeList}, Elem: NativeType{proto: protoVersion4, typ: TypeInt}}, true},
+		{"list<bigint>", CollectionType{NativeType: NativeType{proto: protoVersion4, typ: TypeList}, Elem: NativeType{proto: protoVersion4, typ: TypeBigInt}}, true},
+		{"list<timestamp>", CollectionType{NativeType: NativeType{proto: protoVersion4, typ: TypeList}, Elem: NativeType{proto: protoVersion4, typ: TypeTimestamp}}, true},
+		{"list<counter>", CollectionType{NativeType: NativeType{proto: protoVersion4, typ: TypeList}, Elem: NativeType{proto: protoVersion4, typ: TypeCounter}}, true},
+		{"set<float>", CollectionType{NativeType: NativeType{proto: protoVersion4, typ: TypeSet}, Elem: NativeType{proto: protoVersion4, typ: TypeFloat}}, true},
+		{"set<int>", CollectionType{NativeType: NativeType{proto: protoVersion4, typ: TypeSet}, Elem: NativeType{proto: protoVersion4, typ: TypeInt}}, true},
+
+		// Lists/sets with non-pooled elem types.
+		{"list<text>", CollectionType{NativeType: NativeType{proto: protoVersion4, typ: TypeList}, Elem: NativeType{proto: protoVersion4, typ: TypeVarchar}}, false},
+		{"set<blob>", CollectionType{NativeType: NativeType{proto: protoVersion4, typ: TypeSet}, Elem: NativeType{proto: protoVersion4, typ: TypeBlob}}, false},
+		{"list<uuid>", CollectionType{NativeType: NativeType{proto: protoVersion4, typ: TypeList}, Elem: NativeType{proto: protoVersion4, typ: TypeUUID}}, false},
+
+		// Maps are never pooled.
+		{"map<int,int>", CollectionType{NativeType: NativeType{proto: protoVersion4, typ: TypeMap}, Key: NativeType{proto: protoVersion4, typ: TypeInt}, Elem: NativeType{proto: protoVersion4, typ: TypeInt}}, false},
+
+		// Native types are never pooled.
+		{"int", NativeType{proto: protoVersion4, typ: TypeInt}, false},
+		{"text", NativeType{proto: protoVersion4, typ: TypeVarchar}, false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := pooledMarshalType(tt.info)
+			if got != tt.expect {
+				t.Errorf("pooledMarshalType(%s) = %v, want %v", tt.name, got, tt.expect)
+			}
+		})
+	}
+}
+
+// TestPooledMarshalValue checks that pooledMarshalValue additionally
+// requires the Go value's concrete type to match the fast path, unlike
+// pooledMarshalType which only looks at the CQL type.
+func TestPooledMarshalValue(t *testing.T) {
+	listInt := CollectionType{NativeType: NativeType{proto: protoVersion4, typ: TypeList}, Elem: NativeType{proto: protoVersion4, typ: TypeInt}}
+	vectorFloat := VectorType{Dimensions: 3, SubType: NativeType{proto: protoVersion4, typ: TypeFloat}}
+	vectorInt := VectorType{Dimensions: 3, SubType: NativeType{proto: protoVersion4, typ: TypeInt}}
+
+	tests := []struct {
+		name   string
+		info   TypeInfo
+		value  any
+		expect bool
+	}{
+		{"list<int> + []int32 matches", listInt, []int32{1, 2}, true},
+		{"list<int> + []int matches", listInt, []int{1, 2}, true},
+		{"list<int> + []int8 falls back to reflect", listInt, []int8{1, 2}, false},
+		{"vector<float> + []float32 matches", vectorFloat, []float32{1, 2, 3}, true},
+		{"vector<float> + []float64 falls back to reflect", vectorFloat, []float64{1, 2, 3}, false},
+		{"vector<int> + []int32 matches", vectorInt, []int32{1, 2, 3}, true},
+		{"vector<int> + []int matches", vectorInt, []int{1, 2, 3}, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := pooledMarshalValue(tt.info, tt.value)
+			if got != tt.expect {
+				t.Errorf("pooledMarshalValue(%s) = %v, want %v", tt.name, got, tt.expect)
+			}
+		})
+	}
+}
+
+// marshalReusesOutput checks that marshal, once one of its outputs is released
+// with putMarshalOutput, writes a later output into that same array, and that
+// the reused output is still encoded correctly. Each attempt releases a fresh
+// output exactly once; see TestGetMarshalOutputFromPool.
+func marshalReusesOutput(t *testing.T, marshal func() ([]byte, error)) {
+	t.Helper()
+	first, err := marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(first) < marshalOutputMinPooled {
+		t.Fatalf("a %d-byte output bypasses the pool; the test needs at least %d", len(first), marshalOutputMinPooled)
+	}
+	want := bytes.Clone(first)
+	for i := 0; i < poolRetryAttempts; i++ {
+		prev, err := marshal()
+		if err != nil {
+			t.Fatal(err)
+		}
+		putMarshalOutput(prev)
+		got, err := marshal()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatal("data mismatch after pool reuse")
+		}
+		if unsafe.SliceData(got) == unsafe.SliceData(prev) {
+			return
+		}
+	}
+	t.Fatal("a released output was never reused")
+}
+
+func TestMarshalVectorFloat32UsesPool(t *testing.T) {
+	vec := make([]float32, marshalOutputMinPooled/4) // 4 bytes each: exactly marshalOutputMinPooled
+	for i := range vec {
+		vec[i] = float32(i) + 0.5
+	}
+	marshalReusesOutput(t, func() ([]byte, error) { return marshalVectorFloat32(vec, len(vec)) })
+}
+
+func TestMarshalListInt32UsesPool(t *testing.T) {
+	list := make([]int32, marshalOutputMinPooled/8) // 4-byte count + 8 bytes each
+	for i := range list {
+		list[i] = int32(i) * 10
+	}
+	marshalReusesOutput(t, func() ([]byte, error) { return marshalListInt32(list) })
+}
+
+// TestMarshalQueryValue_PooledFlag_FastPathTypeMismatchNotPooled verifies
+// dst.pooled reflects whether the fast path actually ran, not just whether
+// the CQL type is poolable. []int8 doesn't match the fast path's concrete
+// type for TypeInt ([]int32/[]int), so it falls back to reflect.
+func TestMarshalQueryValue_PooledFlag_FastPathTypeMismatchNotPooled(t *testing.T) {
+	q := &queryValues{}
+	info := CollectionType{
+		NativeType: NativeType{proto: protoVersion4, typ: TypeList},
+		Elem:       NativeType{proto: protoVersion4, typ: TypeInt},
+	}
+	if err := marshalQueryValue(info, []int8{1, 2, 3}, q); err != nil {
+		t.Fatal(err)
+	}
+	if q.pooled {
+		t.Error("expected pooled=false: []int8 does not match the fast path's concrete type for TypeInt")
+	}
+}
+
+// swappingMarshaler replaces the *any it is stored in with a poolable []int32
+// while encoding, and returns bytes it keeps.
+type swappingMarshaler struct {
+	slot *any
+	out  []byte
+}
+
+func (m swappingMarshaler) MarshalCQL(TypeInfo) ([]byte, error) {
+	*m.slot = []int32{1}
+	return m.out, nil
+}
+
+// A user Marshaler reached through a *any must not be pooled, even if it
+// swaps the pointee for a poolable type while encoding.
+func TestMarshalQueryValue_PointerToUserMarshalerNotPooled(t *testing.T) {
+	info := CollectionType{
+		NativeType: NativeType{proto: protoVersion4, typ: TypeList},
+		Elem:       NativeType{proto: protoVersion4, typ: TypeInt},
+	}
+	var slot any
+	slot = swappingMarshaler{slot: &slot, out: []byte("USER_DATA")}
+	q := &queryValues{}
+	if err := marshalQueryValue(info, &slot, q); err != nil {
+		t.Fatal(err)
+	}
+	if q.pooled {
+		t.Error("output of a user Marshaler behind a pointer must not be flagged as pooled")
+	}
+
+	// A pointer to a poolable slice still pools.
+	ints := []int32{1, 2, 3}
+	q = &queryValues{}
+	if err := marshalQueryValue(info, &ints, q); err != nil {
+		t.Fatal(err)
+	}
+	if !q.pooled {
+		t.Error("expected *[]int32 marshal to be flagged as pooled")
+	}
+}
+
+// A vector bound through the query path is flagged for return to the output
+// pool, like a list, so its buffer is recycled after the framer copies it.
+func TestMarshalQueryValue_VectorPooled(t *testing.T) {
+	info := makeFastVectorType(TypeFloat, 3)
+	q := &queryValues{}
+	if err := marshalQueryValue(info, []float32{1, 2, 3}, q); err != nil {
+		t.Fatal(err)
+	}
+	if !q.pooled {
+		t.Error("expected []float32 vector marshal to be flagged as pooled")
+	}
+	q = &queryValues{}
+	if err := marshalQueryValue(info, []float64{1, 2, 3}, q); err == nil && q.pooled {
+		t.Error("a type-mismatched vector must not be flagged as pooled")
+	}
+}
+
+// A null bind against a list or vector type with no element metadata marshals
+// without reading that metadata, so the pool predicates must not read it either.
+func TestPooledPredicatesMissingElementType(t *testing.T) {
+	for _, typ := range []TypeInfo{
+		CollectionType{NativeType: NewNativeType(4, TypeList)},
+		VectorType{NativeType: NewCustomType(4, TypeCustom, apacheCassandraTypePrefix+"VectorType")},
+	} {
+		if pooledMarshalType(typ) {
+			t.Errorf("pooledMarshalType(%T without element type) = true", typ)
+		}
+		var q queryValues
+		if err := marshalQueryValue(typ, nil, &q); err != nil {
+			t.Errorf("marshalQueryValue(%T, nil): %v", typ, err)
+		}
+		if q.pooled {
+			t.Errorf("a null bind for %T must not be pooled", typ)
+		}
+	}
+}
+
+// Only poolable column types need the bind value dereferenced; for any other
+// type, marshalQueryValue must allocate no more than Marshal itself.
+func TestMarshalQueryValueNoExtraAllocsForUnpoolableTypes(t *testing.T) {
+	info := NativeType{proto: protoVersion4, typ: TypeBigInt}
+	v := int64(1 << 40) // outside the runtime's small-integer cache, so boxing it allocates
+	marshalAllocs := testing.AllocsPerRun(100, func() {
+		if _, err := Marshal(info, &v); err != nil {
+			t.Fatal(err)
+		}
+	})
+	var q queryValues
+	queryAllocs := testing.AllocsPerRun(100, func() {
+		if err := marshalQueryValue(info, &v, &q); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if queryAllocs > marshalAllocs {
+		t.Fatalf("marshalQueryValue allocates %.0f times, Marshal %.0f", queryAllocs, marshalAllocs)
 	}
 }
