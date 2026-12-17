@@ -1553,6 +1553,9 @@ func marshalTuple(info TypeInfo, value any) ([]byte, error) {
 	case unsetColumn:
 		return nil, unmarshalErrorf("Invalid request: UnsetValue is unsupported for tuples")
 	case []any:
+		if v == nil {
+			return nil, nil
+		}
 		if len(v) != len(tuple.Elems) {
 			return nil, unmarshalErrorf("cannont marshal tuple: wrong number of elements")
 		}
@@ -1608,6 +1611,9 @@ func marshalTuple(info TypeInfo, value any) ([]byte, error) {
 
 		return buf, nil
 	case reflect.Slice, reflect.Array:
+		if k == reflect.Slice && rv.IsNil() {
+			return nil, nil
+		}
 		size := rv.Len()
 		if size != len(tuple.Elems) {
 			return nil, marshalErrorf("can not marshal tuple into %v of length %d need %d elements", k, size, len(tuple.Elems))

@@ -1411,10 +1411,18 @@ func TestMarshalTupleNull(t *testing.T) {
 		NativeType: NativeType{proto: protoVersion4, typ: TypeTuple},
 		Elems:      []TypeInfo{NativeType{proto: protoVersion4, typ: TypeInt}, NativeType{proto: protoVersion4, typ: TypeInt}},
 	}
-	for _, value := range []any{nil, (*[]any)(nil)} {
+	type tupleSlice []any
+	var slice []any
+	for _, value := range []any{nil, (*[]any)(nil), slice, &slice, []int(nil), tupleSlice(nil)} {
 		data, err := Marshal(info, value)
 		if err != nil || data != nil {
 			t.Fatalf("Marshal(%#v) = %v, %v; want CQL null", value, data, err)
+		}
+	}
+	for _, value := range []any{[]any{}, []int{}, tupleSlice{}} {
+		data, err := Marshal(info, value)
+		if err == nil || data != nil {
+			t.Errorf("Marshal(%#v) = %v, %v; want an arity error and no data", value, data, err)
 		}
 	}
 }
