@@ -33,21 +33,16 @@ func cassandraOverride(base, override string) string {
 func TestRecreateSchema(t *testing.T) {
 	t.Parallel()
 
-	failsOnOldScylla := false
-	if *flagDistribution == "scylla" && flagCassVersion.Before(2024, 0, 0) {
-		failsOnOldScylla = true
-	}
-
 	session := createSessionFromClusterTabletsDisabled(createCluster(), t)
 	defer session.Close()
 
 	getStmtFromCluster := isDescribeKeyspaceSupported(t, session)
-	tabletsAutoEnabled := isTabletsSupported() && isTabletsAutoEnabled()
+	tabletsSupported := isTabletsSupported()
 
 	tcs := []struct {
 		Name            string
 		FixedKeyspace   string // original keyspace name used in .cql files
-		FailWithTablets bool
+		DisableTablets  bool   // views and indexes are unsupported with tablets on older ScyllaDB
 		Input           string
 		CassandraInput  string // overrides Input on Cassandra, when its CQL syntax requirements differ
 		Golden          string
@@ -68,29 +63,29 @@ func TestRecreateSchema(t *testing.T) {
 			Golden:         "testdata/recreate/table_golden.cql",
 		},
 		{
-			Name:            "Materialized Views",
-			FixedKeyspace:   "gocqlx_mv",
-			FailWithTablets: failsOnOldScylla,
-			Input:           "testdata/recreate/materialized_views.cql",
-			// Cassandra requires every MV primary key column not in the SELECT list
-			// to be explicitly restricted with IS NOT NULL; Scylla does not.
+			Name:           "Materialized Views",
+			FixedKeyspace:  "gocqlx_mv",
+			DisableTablets: true,
+			Input:          "testdata/recreate/materialized_views.cql",
+			// Cassandra requires every MV primary key column to be explicitly
+			// restricted with IS NOT NULL; Scylla does not.
 			CassandraInput: "testdata/recreate/materialized_views_cassandra.cql",
 			Golden:         "testdata/recreate/materialized_views_golden.cql",
 			// Cassandra's rendered dump includes the extra IS NOT NULL restriction above.
 			CassandraGolden: "testdata/recreate/materialized_views_golden_cassandra.cql",
 		},
 		{
-			Name:            "Index",
-			FixedKeyspace:   "gocqlx_idx",
-			FailWithTablets: failsOnOldScylla,
-			Input:           "testdata/recreate/index.cql",
-			Golden:          "testdata/recreate/index_golden.cql",
+			Name:           "Index",
+			FixedKeyspace:  "gocqlx_idx",
+			DisableTablets: true,
+			Input:          "testdata/recreate/index.cql",
+			Golden:         "testdata/recreate/index_golden.cql",
 		},
 		{
-			Name:            "Secondary Index",
-			FixedKeyspace:   "gocqlx_sec_idx",
-			FailWithTablets: failsOnOldScylla,
-			Input:           "testdata/recreate/secondary_index.cql",
+			Name:           "Secondary Index",
+			FixedKeyspace:  "gocqlx_sec_idx",
+			DisableTablets: true,
+			Input:          "testdata/recreate/secondary_index.cql",
 			// Cassandra's CQL grammar doesn't accept Scylla's multi-column
 			// index target syntax "((location), name)"; use a single-column index.
 			CassandraInput:  "testdata/recreate/secondary_index_cassandra.cql",
@@ -138,6 +133,11 @@ func TestRecreateSchema(t *testing.T) {
 
 			queries := trimQueries(splitStatements(inStr))
 			for _, q := range queries {
+				// Fixtures create their own keyspaces; the session helper only
+				// disables tablets for its shared test keyspace.
+				if tabletsSupported && test.DisableTablets && strings.HasPrefix(q, "CREATE KEYSPACE ") {
+					q += " AND tablets = {'enabled': false}"
+				}
 				qr := session.Query(q, nil)
 				err = qr.Exec()
 				qr.Release()
@@ -146,15 +146,7 @@ func TestRecreateSchema(t *testing.T) {
 				}
 			}
 
-			if tabletsAutoEnabled && test.FailWithTablets {
-				if err == nil {
-					t.Errorf("did not get expected error or tablets")
-				} else if strings.Contains(err.Error(), "not supported") && strings.Contains(err.Error(), "tablets") {
-					return
-				} else {
-					t.Fatal("query failed with unexpected error", err)
-				}
-			} else if err != nil {
+			if err != nil {
 				t.Fatal("invalid input query", err)
 			}
 
