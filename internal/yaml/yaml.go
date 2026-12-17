@@ -48,7 +48,7 @@ func legacyScalars(node *yamlv4.Node) error {
 	// The previous decoder resolved YAML 1.1 booleans before JSON conversion
 	// and kept timestamp scalars as strings. Preserve existing bundle values.
 	if node.Kind == yamlv4.ScalarNode {
-		if node.Tag == "!!merge" || (node.Tag == "!" && node.Value == "<<") {
+		if node.Tag == "!!merge" || isMergeKey(node) {
 			node.Tag = "!!str"
 		}
 		if (node.Tag == "!!float" || node.Tag == "!!int") && node.Value == "-0" {

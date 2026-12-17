@@ -283,6 +283,7 @@ func TestCloudBundleMergedZeroKeys(t *testing.T) {
 		{"{<<: {<<: {-0.0: {server: first}}}, 0.0: {server: last}}", map[string]string{"0": "last"}},
 		{"{<<: {<<: {0.0: {server: first}}}, -0.0: {server: last}}", map[string]string{"-0": "last"}},
 		{"{-0.0: {server: only}}", map[string]string{"-0": "only"}},
+		{"{-0: {server: integer}, -0.0: {server: float}}", map[string]string{"0": "integer", "-0": "float"}},
 		{"{<<: {-0.0: {server: only}}}", map[string]string{"-0": "only"}},
 		{"{0: {server: integer}, <<: {-0.0: {server: float}}}", map[string]string{"0": "integer", "-0": "float"}},
 		{"{-0: {server: integer}, <<: {-0.0: {server: float}}}", map[string]string{"0": "integer", "-0": "float"}},
@@ -310,7 +311,7 @@ func TestCloudBundleMergeKeyAliases(t *testing.T) {
 	for _, key := range []string{"&name <<", "! &name <<"} {
 		t.Run(key, func(t *testing.T) {
 			var config scyllacloud.ConnectionConfig
-			input := fmt.Sprintf(`defaults:
+			input := fmt.Sprintf(`defaults: &defaults
   %s: {password: inherited}
 currentContext: "<<"
 contexts:
@@ -319,12 +320,16 @@ contexts:
   <<: {}
 authInfos:
   default: {password: *name}
+  inherited: {<<: *defaults}
 `, key)
 			if err := yaml.Unmarshal([]byte(input), &config); err != nil {
 				t.Fatal(err)
 			}
 			if config.CurrentContext != "<<" || config.Contexts["<<"] == nil || config.AuthInfos["default"].Password != "<<" {
 				t.Fatalf("aliased merge scalar lost its string meaning: %#v", config)
+			}
+			if got := config.AuthInfos["inherited"].Password; got != "inherited" {
+				t.Fatalf("merged password = %q, want inherited", got)
 			}
 		})
 	}
