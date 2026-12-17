@@ -67,8 +67,8 @@ func TestRecreateSchema(t *testing.T) {
 			FixedKeyspace:  "gocqlx_mv",
 			DisableTablets: true,
 			Input:          "testdata/recreate/materialized_views.cql",
-			// Cassandra requires every MV primary key column to be explicitly
-			// restricted with IS NOT NULL; Scylla does not.
+			// Cassandra requires every MV primary key column in the projection
+			// and an explicit IS NOT NULL restriction; Scylla does not.
 			CassandraInput: "testdata/recreate/materialized_views_cassandra.cql",
 			Golden:         "testdata/recreate/materialized_views_golden.cql",
 			// Cassandra's rendered dump includes the extra IS NOT NULL restriction above.
