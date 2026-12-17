@@ -124,9 +124,9 @@ jobs:
           path: |
             testdata/pki
             bin/
-          key: tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Makefile') }}
+          key: tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('testdata/pki/*.cnf', 'testdata/pki/generate_certs.sh') }}-${{ hashFiles('Makefile') }}
           restore-keys: |
-            tools-${{ runner.os }}-${{ runner.arch }}-
+            tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('testdata/pki/*.cnf', 'testdata/pki/generate_certs.sh') }}-
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
@@ -223,9 +223,9 @@ jobs:
           path: |
             testdata/pki
             bin/
-          key: tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Makefile') }}
+          key: tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('testdata/pki/*.cnf', 'testdata/pki/generate_certs.sh') }}-${{ hashFiles('Makefile') }}
           restore-keys: |
-            tools-${{ runner.os }}-${{ runner.arch }}-
+            tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('testdata/pki/*.cnf', 'testdata/pki/generate_certs.sh') }}-
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
@@ -322,3 +322,12 @@ jobs:
           TEST_COMPRESSOR=no-compression \
           TEST_OPTS="-run=TestLargeSizeQuery|TestPrepareExecuteMetadataChangedFlag" \
           make test-integration-cassandra
+
+      - name: Upload Cassandra logs on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: cassandra-logs-${{ github.run_attempt }}-${{ matrix.version }}-${{ matrix.suite }}-${{ matrix.arch }}
+          path: ~/.ccm/gocql_cassandra_integration_test/node*/logs/
+          if-no-files-found: warn
+          retention-days: 7

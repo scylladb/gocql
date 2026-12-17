@@ -66,9 +66,9 @@ jobs:
         if: matrix.arch == 'amd64' || github.event_name == 'workflow_dispatch'
         with:
           path: testdata/pki
-          key: pki-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Makefile') }}
+          key: pki-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('testdata/pki/*.cnf', 'testdata/pki/generate_certs.sh') }}-${{ hashFiles('Makefile') }}
           restore-keys: |
-            pki-${{ runner.os }}-${{ runner.arch }}-
+            pki-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('testdata/pki/*.cnf', 'testdata/pki/generate_certs.sh') }}-
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:

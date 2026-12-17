@@ -34,6 +34,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/binary"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -141,6 +142,19 @@ func TestSimple(t *testing.T) {
 	if err := db.Query("void").Exec(); err != nil {
 		t.Fatalf("0x%x: %v", defaultProto, err)
 	}
+}
+
+// Java requires a v3 trust anchor to carry the CA basic constraint. OpenSSL
+// 3.2+ emits v3 certificates even when no extension section is selected.
+func TestPKICA(t *testing.T) {
+	data, err := os.ReadFile("testdata/pki/ca.crt")
+	require.NoError(t, err)
+	block, _ := pem.Decode(data)
+	require.NotNil(t, block)
+	cert, err := x509.ParseCertificate(block.Bytes)
+	require.NoError(t, err)
+	require.True(t, cert.IsCA, "test CA must include basicConstraints CA:TRUE")
+	require.NotZero(t, cert.KeyUsage&x509.KeyUsageCertSign)
 }
 
 func TestSSLSimple(t *testing.T) {

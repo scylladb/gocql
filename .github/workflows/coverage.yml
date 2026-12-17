@@ -64,9 +64,9 @@ jobs:
           path: |
             testdata/pki
             bin/
-          key: tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Makefile') }}
+          key: tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('testdata/pki/*.cnf', 'testdata/pki/generate_certs.sh') }}-${{ hashFiles('Makefile') }}
           restore-keys: |
-            tools-${{ runner.os }}-${{ runner.arch }}-
+            tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('testdata/pki/*.cnf', 'testdata/pki/generate_certs.sh') }}-
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
