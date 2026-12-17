@@ -320,7 +320,7 @@ jobs:
         run: |
           TEST_CQL_PROTOCOL=5 \
           TEST_COMPRESSOR=no-compression \
-          TEST_OPTS="-run=TestLargeSizeQuery|TestPrepareExecuteMetadataChangedFlag" \
+          TEST_OPTS="-run='TestLargeSizeQuery|TestPrepareExecuteMetadataChangedFlag'" \
           make test-integration-cassandra
 
       - name: Upload Cassandra logs on failure
