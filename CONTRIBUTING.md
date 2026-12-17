@@ -112,6 +112,10 @@ integration matrix on amd64. Releases run the full integration matrix on both ar
 These callers pass comma-separated architecture and database-version lists to the reusable
 workflows; an empty ScyllaDB or Cassandra version list skips that database's integration job.
 
+Add the `run-pre-release-tests` label to a pull request to run build and unit tests,
+plus the full ScyllaDB and Cassandra integration matrix, on amd64 and arm64. Adding
+or removing the label reruns PR CI with the selected matrix.
+
 Publish both tags first, then bump the pin -- the order matters. A pin that lags its newest tag
 is only a warning, because a `require` is a lower bound: it still resolves, and the README's
 `replace` selects the version a consumer builds against. The window between publishing

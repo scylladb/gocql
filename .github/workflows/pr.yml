@@ -2,7 +2,7 @@ name: PR CI
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened]
+    types: [opened, synchronize, reopened, labeled, unlabeled]
     # The required gate must report for every PR, including documentation changes.
 
 permissions:
@@ -26,7 +26,8 @@ jobs:
     uses: ./.github/workflows/build.yml
     with:
       target_commit: ${{ github.sha }}
-      arch: amd64
+      arch: ${{ contains(github.event.pull_request.labels.*.name, 'run-pre-release-tests') && 'amd64,arm64' || 'amd64' }}
+      full-tests: ${{ contains(github.event.pull_request.labels.*.name, 'run-pre-release-tests') }}
 
   integration:
     name: Integration tests
@@ -34,9 +35,9 @@ jobs:
     uses: ./.github/workflows/integration.yml
     with:
       target_commit: ${{ github.sha }}
-      scylla_versions: LATEST
-      cassandra_versions: ''
-      arch: amd64
+      scylla_versions: ${{ contains(github.event.pull_request.labels.*.name, 'run-pre-release-tests') && 'LATEST,PRIOR,LTS-LATEST,LTS-PRIOR' || 'LATEST' }}
+      cassandra_versions: ${{ contains(github.event.pull_request.labels.*.name, 'run-pre-release-tests') && '5-LATEST,4-LATEST' || '' }}
+      arch: ${{ contains(github.event.pull_request.labels.*.name, 'run-pre-release-tests') && 'amd64,arm64' || 'amd64' }}
 
   gate:
     name: Release queue validation
