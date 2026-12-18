@@ -33,6 +33,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -2589,6 +2590,23 @@ func marshalQueryValue(typ TypeInfo, value any, dst *queryValues) error {
 		value = named.value
 	}
 
+	// Resolve the value Marshal dispatches on BEFORE calling it: Marshal
+	// dereferences a non-nil pointer that is not itself a Marshaler (e.g.
+	// *[]int32 -> []int32, or a *any holding a Marshaler). The Marshaler and
+	// pooling checks below both use this value; re-reading the argument after
+	// Marshal could see a pointee that a user MarshalCQL replaced. User
+	// Marshaler output is never pooled: a later getMarshalOutput could
+	// overwrite memory the user still reads.
+	// Only poolable column types need it; Interface() allocates for most pointees.
+	poolable := pooledMarshalType(typ)
+	dispatched := value
+	if _, ok := value.(Marshaler); poolable && !ok {
+		if rv := reflect.ValueOf(value); rv.Kind() == reflect.Ptr && !rv.IsNil() {
+			dispatched = rv.Elem().Interface()
+		}
+	}
+	_, userMarshaler := dispatched.(Marshaler)
+
 	if _, ok := value.(unsetColumn); !ok {
 		val, err := Marshal(typ, value)
 		if err != nil {
@@ -2596,6 +2614,7 @@ func marshalQueryValue(typ TypeInfo, value any, dst *queryValues) error {
 		}
 
 		dst.value = val
+		dst.pooled = poolable && !userMarshaler && pooledMarshalValue(typ, dispatched) && cap(val) <= marshalBufMaxCap
 	} else {
 		dst.isUnset = true
 	}
@@ -2705,6 +2724,23 @@ func (c *Conn) executeQueryWithMetrics(ctx context.Context, qry *Query, metrics 
 	// where only GetRoutingKey has written it.
 	routingKeyspace, routingTable := qry.routingInfo.keyspaceTable()
 
+	// pooledBufs collects marshalled byte slices so they can be
+	// returned to marshalOutputPool once c.exec returns: c.exec copies
+	// them into the frame (buildFrame → writeBytes) but only returns
+	// after the response, a timeout or a cancellation, so they are held
+	// for the round trip. Collected as they're marshalled, not by scanning
+	// params.values afterwards, since putQueryValues recycles that slice
+	// right after c.exec returns.
+	// The defer is a safety net for early returns (e.g. a marshal error);
+	// the normal path releases explicitly right after c.exec and clears
+	// the slice so this doesn't double-release.
+	var pooledBufs [][]byte
+	defer func() {
+		for _, buf := range pooledBufs {
+			putMarshalOutput(buf)
+		}
+	}()
+
 	if !qry.skipPrepare && qry.shouldPrepare() {
 		// Prepare all DML queries. Other queries can not be prepared.
 		var err error
@@ -2739,6 +2775,7 @@ func (c *Conn) executeQueryWithMetrics(ctx context.Context, qry *Query, metrics 
 		}
 
 		params.values = getQueryValues(len(values))
+
 		for i := 0; i < len(values); i++ {
 			v := &params.values[i]
 			value := values[i]
@@ -2746,6 +2783,9 @@ func (c *Conn) executeQueryWithMetrics(ctx context.Context, qry *Query, metrics 
 			if err := marshalQueryValue(typ, value, v); err != nil {
 				putQueryValues(params.values)
 				return &Iter{err: err}
+			}
+			if v.pooled {
+				pooledBufs = append(pooledBufs, v.value)
 			}
 		}
 
@@ -2784,6 +2824,12 @@ func (c *Conn) executeQueryWithMetrics(ctx context.Context, qry *Query, metrics 
 	}
 
 	framer, err := c.exec(ctx, frame, qry.trace, qry.GetRequestTimeout())
+	// c.exec copied the pooled marshal buffers into its frame and has
+	// returned, so nothing reads them any more: release them.
+	for _, buf := range pooledBufs {
+		putMarshalOutput(buf)
+	}
+	pooledBufs = nil
 	// Return pooled values; consumed by buildFrame at the start of c.exec().
 	// Returned after round-trip (not right after serialization) for simplicity.
 	putQueryValues(params.values)
@@ -3049,6 +3095,18 @@ func (c *Conn) executeBatch(ctx context.Context, batch *Batch) (iter *Iter) {
 
 	hasLwtEntries := false
 
+	// pooledBufs collects marshalled byte slices from fast-path marshal
+	// functions so they can be returned to marshalOutputPool once c.exec,
+	// which copies them into the frame, returns (after the response, a
+	// timeout or a cancellation). The defer is installed before the loop so
+	// that buffers are returned even if a later marshalQueryValue call fails.
+	var pooledBufs [][]byte
+	defer func() {
+		for _, buf := range pooledBufs {
+			putMarshalOutput(buf)
+		}
+	}()
+
 	for i := 0; i < n; i++ {
 		entry := &batch.Entries[i]
 		b := &req.statements[i]
@@ -3112,6 +3170,9 @@ func (c *Conn) executeBatch(ctx context.Context, batch *Batch) (iter *Iter) {
 					putBatchQueryValues(req.statements)
 					return &Iter{err: err}
 				}
+				if v.pooled {
+					pooledBufs = append(pooledBufs, v.value)
+				}
 			}
 
 			if !hasLwtEntries && info.request.lwt {
@@ -3130,6 +3191,12 @@ func (c *Conn) executeBatch(ctx context.Context, batch *Batch) (iter *Iter) {
 
 	// TODO: should batch support tracing?
 	framer, err := c.exec(batch.Context(), req, batch.trace, batch.GetRequestTimeout())
+	// c.exec copied the pooled marshal buffers into its frame and has
+	// returned, so nothing reads them any more: release them.
+	for _, buf := range pooledBufs {
+		putMarshalOutput(buf)
+	}
+	pooledBufs = nil
 	// Return pooled values; consumed by buildFrame at the start of c.exec().
 	// Returned after round-trip (not right after serialization) for simplicity.
 	putBatchQueryValues(req.statements)
