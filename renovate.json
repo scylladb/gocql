@@ -7,7 +7,37 @@
   "postUpdateOptions": [
     "gomodTidy"
   ],
+  "pep621": {
+    "lockFileMaintenance": {
+      "enabled": true
+    }
+  },
   "packageRules": [
+    {
+      "description": "Update docs Python dependencies together, including transitive dependencies through lock file maintenance",
+      "matchManagers": [
+        "pep621"
+      ],
+      "matchFileNames": [
+        "docs/pyproject.toml",
+        "docs/uv.lock"
+      ],
+      "rangeStrategy": "update-lockfile",
+      "groupName": "docs"
+    },
+    {
+      "description": "Keep the docs Python requirement aligned with the documentation build environment",
+      "matchManagers": [
+        "pep621"
+      ],
+      "matchFileNames": [
+        "docs/pyproject.toml"
+      ],
+      "matchDepTypes": [
+        "requires-python"
+      ],
+      "enabled": false
+    },
     {
       "matchManagers": [
         "gomod"

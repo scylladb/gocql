@@ -6,13 +6,13 @@ on:
   push:
     paths:
       - "docs/**"
-      - ".github/workflows/docs-pr.yml"
+      - ".github/workflows/docs-*.yml"
       - ".github/workflows/docs.yml"
   pull_request:
     types: [opened, synchronize, reopened]
     paths:
       - "docs/**"
-      - ".github/workflows/docs-pr.yml"
+      - ".github/workflows/docs-*.yml"
       - ".github/workflows/docs.yml"
   workflow_dispatch:
 
