@@ -76,20 +76,20 @@ func TestReleaseValidationCannotUsePublicationCredentials(t *testing.T) {
 	}
 }
 
-func TestReleasePublicationNeedsSuccessfulLandedQueue(t *testing.T) {
+func TestReleasePublicationUsesMergedPRValidation(t *testing.T) {
 	w := releaseWorkflowFile(t, "release-publish.yml")
-	if len(w.On) != 1 || w.On["workflow_run"] == nil {
-		t.Fatal("publication must only start from the queue workflow_run")
+	if len(w.On) != 2 || w.On["pull_request_target"] == nil || w.On["workflow_dispatch"] == nil {
+		t.Fatal("publication must start after merging a release PR or explicit recovery")
 	}
-	trigger := w.On["workflow_run"].(map[string]any)
-	if !reflect.DeepEqual(trigger["workflows"], []any{releaseWorkflowFile(t, "release-queue.yml").Name}) ||
-		!reflect.DeepEqual(trigger["types"], []any{"completed"}) {
-		t.Fatal("publication must subscribe to the exact queue workflow's completion")
+	trigger := w.On["pull_request_target"].(map[string]any)
+	if !reflect.DeepEqual(trigger["branches"], []any{"master"}) ||
+		!reflect.DeepEqual(trigger["types"], []any{"closed"}) {
+		t.Fatal("publication must subscribe only to closed PRs against master")
 	}
-	if !strings.Contains(w.Jobs["handoff"].If, "github.event.workflow_run.conclusion == 'success'") ||
-		!strings.Contains(w.Jobs["handoff"].If, "github.event.workflow_run.event == 'merge_group'") ||
+	if !strings.Contains(w.Jobs["handoff"].If, "github.event.pull_request.merged == true") ||
+		!strings.Contains(w.Jobs["handoff"].If, "github.ref == 'refs/heads/master'") ||
 		!strings.Contains(w.Jobs["handoff"].If, "github.repository == 'scylladb/gocql'") {
-		t.Fatal("publication must filter successful upstream native queue events")
+		t.Fatal("publication must filter merged upstream PRs and require trusted master")
 	}
 	if w.Concurrency.Cancel || w.Concurrency.Queue != "max" {
 		t.Fatal("publication must retain pending runs and never cancel a partial release")
@@ -103,11 +103,14 @@ func TestReleasePublicationNeedsSuccessfulLandedQueue(t *testing.T) {
 		if strings.Contains(step.Run, "go build -trimpath") {
 			seenBuild = true
 		}
-		if strings.Contains(step.Run, "publish-input") {
+		if strings.Contains(step.Run, "merged_pr.py publish-input") {
 			seenVerify = true
 		}
 		if step.Env["GPG_PRIVATE_KEY"] != "" && (!seenVerify || !seenBuild || step.Run != `"$RUNNER_TEMP/release-helper" publish`) {
 			t.Fatal("signing credentials must only reach the trusted controller after input verification")
+		}
+		if strings.HasPrefix(step.Uses, "actions/checkout@") && step.With["ref"] != "${{ github.sha }}" {
+			t.Fatal("publisher must check out the trusted workflow revision")
 		}
 	}
 	if !seenVerify || !seenBuild {

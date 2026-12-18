@@ -123,18 +123,6 @@ class RepositoryTest(unittest.TestCase):
         retained = self.root / "validated"
         queue.retain(destination, retained)
         self.info = json.loads((retained / "candidate.json").read_text())
-        self.workflow = {
-            "id": 17,
-            "run_attempt": 1,
-            "event": "merge_group",
-            "path": queue.QUEUE_WORKFLOW,
-            "status": "completed",
-            "conclusion": "success",
-            "head_sha": self.candidate_sha,
-            "head_branch": self.group["head_ref"][11:],
-            "repository": {"full_name": queue.REPOSITORY},
-            "head_repository": {"full_name": queue.REPOSITORY},
-        }
         return retained
 
     def land(self):
@@ -232,7 +220,7 @@ class QueueTests(RepositoryTest):
 
     def test_real_native_candidate_and_source_bundle(self):
         retained = self.exported()
-        self.assertEqual(queue.verify_source(retained, self.workflow), self.info)
+        self.git("bundle", "verify", str(retained / "source.bundle"))
         self.assertTrue(self.info["release"])
         self.assertEqual(self.info["pr_head"], self.head)
         self.assertTrue((retained / "source.bundle").is_file())
@@ -309,134 +297,6 @@ class QueueTests(RepositoryTest):
             )
             with self.assertRaises(ValueError):
                 queue.inspect_queue(self.root / "rejected")
-
-    def test_publication_requires_successful_upstream_queue_producer(self):
-        self.exported()
-        self.set_event(
-            "workflow_run",
-            {"workflow_run": {"id": 17, "head_sha": self.candidate_sha}},
-            self.base,
-        )
-        for field, value in [
-            ("event", "pull_request"),
-            ("path", ".github/workflows/other.yml"),
-            ("conclusion", "failure"),
-            ("status", "in_progress"),
-            ("head_sha", "a" * 40),
-            ("head_repository", {"full_name": "someone/gocql"}),
-        ]:
-            workflow = dict(self.workflow, **{field: value})
-            with (
-                self.subTest(field=field),
-                patch.object(queue, "api", return_value=workflow),
-                self.assertRaises(ValueError),
-            ):
-                queue.producer()
-        with patch.object(queue, "api", return_value=self.workflow):
-            self.assertEqual(queue.producer(), self.workflow)
-
-    def test_missing_ambiguous_expired_and_truncated_artifacts_fail(self):
-        self.exported()
-        self.set_event(
-            "workflow_run",
-            {"workflow_run": {"id": 17, "head_sha": self.candidate_sha}},
-            self.base,
-        )
-        valid = {"name": "release-validated", "expired": False}
-        for inventory in [
-            {"total_count": 0, "artifacts": []},
-            {"total_count": 2, "artifacts": [valid, valid]},
-            {"total_count": 1, "artifacts": [dict(valid, expired=True)]},
-            {"total_count": 101, "artifacts": [valid]},
-        ]:
-            with (
-                patch.object(queue, "api", side_effect=[self.workflow, inventory]),
-                self.assertRaises(ValueError),
-            ):
-                queue.download(self.root / "download")
-
-    def test_producer_attempt_tree_and_pr_identity_cannot_change(self):
-        retained = self.exported()
-        for field, value in [
-            ("producer_attempt", 2),
-            ("candidate", "a" * 40),
-            ("tree", "b" * 40),
-            ("pr", 8),
-            ("validated", False),
-            ("repository", "someone/gocql"),
-        ]:
-            changed = dict(self.info, **{field: value})
-            (retained / "candidate.json").write_text(json.dumps(changed))
-            with self.subTest(field=field), self.assertRaises(ValueError):
-                queue.verify_source(retained, self.workflow)
-
-    def test_rebase_landing_and_later_master_commits_are_supported(self):
-        self.exported()
-        landed = self.land()
-        self.assertNotEqual(landed, self.candidate_sha)
-        with patch.object(queue, "api", side_effect=self.fake_api):
-            self.assertEqual(queue.landed_commit(self.info), landed)
-        later = self.git(
-            "commit-tree", self.info["tree"], "-p", landed, "-m", "later master commit"
-        )
-        self.git("update-ref", "refs/heads/master", later)
-        with patch.object(queue, "api", side_effect=self.fake_api):
-            self.assertEqual(queue.landed_commit(self.info), landed)
-
-    def test_removed_and_wrong_tree_queue_entries_do_not_publish(self):
-        self.exported()
-        with patch.object(queue, "api", side_effect=self.fake_api):
-            self.assertIsNone(queue.landed_commit(self.info))
-            self.pr["state"] = "closed"
-            with self.assertRaisesRegex(ValueError, "closed without merging"):
-                queue.landed_commit(self.info)
-            self.pr.update(merged=True, merge_commit_sha=self.base)
-            # A merge commit before the recorded queue base is never eligible.
-            self.assertIsNone(queue.landed_commit(self.info))
-            wrong = self.git(
-                "commit-tree",
-                self.git("rev-parse", self.base + "^{tree}"),
-                "-p",
-                self.base,
-                "-m",
-                "wrong landing",
-            )
-            self.git("update-ref", "refs/heads/master", wrong)
-            self.pr["merge_commit_sha"] = wrong
-            with self.assertRaisesRegex(ValueError, "Landed release tree differs"):
-                queue.landed_commit(self.info)
-
-    def test_publication_input_rechecks_landing_on_retries(self):
-        retained = self.exported()
-        landed = self.land()
-        self.info["landed"] = landed
-        (retained / "candidate.json").write_text(json.dumps(self.info))
-        self.set_event(
-            "workflow_run",
-            {"workflow_run": {"id": 17, "head_sha": self.candidate_sha}},
-            self.base,
-        )
-
-        def api(path):
-            return self.workflow if "/actions/runs/" in path else self.pr
-
-        with patch.object(queue, "api", side_effect=api):
-            queue.publish_input(retained)
-            queue.publish_input(retained)
-            self.pr["head"]["sha"] = self.base
-            with self.assertRaisesRegex(ValueError, "identity changed"):
-                queue.publish_input(retained)
-
-    def test_landing_timeout_and_ordinary_handoff_do_not_publish(self):
-        self.exported()
-        with patch.object(queue, "download", return_value={"release": False}):
-            queue.handoff(self.root / "ordinary-handoff")
-        with (
-            patch.object(queue, "download", return_value=self.info),
-            patch.object(queue.time, "monotonic", side_effect=[0, 1501]),
-            self.assertRaisesRegex(ValueError, "has not landed"),
-        ):
-            queue.handoff(self.root / "timed-out-handoff")
 
     def test_candidate_from_different_attempt_cannot_be_retained(self):
         retained = self.exported()

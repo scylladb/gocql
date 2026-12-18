@@ -1,9 +1,15 @@
 name: Release publication
 
 "on":
-  workflow_run:
-    workflows: [Release queue]
-    types: [completed]
+  pull_request_target:
+    types: [closed]
+    branches: [master]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Merged release PR number (for recovery, for example 1332)
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -17,11 +23,14 @@ concurrency:
 
 jobs:
   handoff:
-    name: Verify queue producer and wait for landing
+    name: Verify merged release PR and successful validation
     if: >-
       github.repository == 'scylladb/gocql' &&
-      github.event.workflow_run.event == 'merge_group' &&
-      github.event.workflow_run.conclusion == 'success'
+      github.ref == 'refs/heads/master' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.pull_request.merged == true &&
+        startsWith(github.event.pull_request.head.ref, 'release/') &&
+        github.event.pull_request.head.repo.full_name == github.repository))
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -38,11 +47,12 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - name: Verify exact producer, retained source and first-parent landing
+      - name: Verify exact PR validation and first-parent landing
         id: landing
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 ci/release/native_queue.py handoff --output "$RUNNER_TEMP/landed"
+          RELEASE_PR: ${{ inputs.pr }}
+        run: python3 ci/release/merged_pr.py handoff --output "$RUNNER_TEMP/landed"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: steps.landing.outputs.release == 'true'
         with:
@@ -78,11 +88,12 @@ jobs:
         with:
           name: release-landed
           path: ${{ runner.temp }}/landed
-      - name: Reverify the original producer and landed tree on every retry
+      - name: Reverify the original PR validation and landed tree on every retry
         id: candidate
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 ci/release/native_queue.py publish-input --input "$RUNNER_TEMP/landed"
+          RELEASE_PR: ${{ inputs.pr }}
+        run: python3 ci/release/merged_pr.py publish-input --input "$RUNNER_TEMP/landed"
       - name: Configure Git authentication
         env:
           GH_TOKEN: ${{ github.token }}
