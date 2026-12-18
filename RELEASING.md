@@ -86,10 +86,12 @@ the publisher job. It reuses existing validation rather than rerunning the
 release matrix. Later changes on master do not enter the release source.
 
 The trusted Go controller rechecks module metadata, blockers and remote state.
-It creates one new commit with the landed commit as its sole parent and the
-same tree. Both author and committer use the publisher key's identity, and the
-commit is signed by that key. The commit is reachable through both release tags;
-it is not added to master's history. LZ4 is published and verified before root:
+It replaces the landed metadata commit in the release history with a signed
+commit that has the same parent and tree. Both author and committer use the
+publisher key's identity, and the commit is signed by that key. The original
+metadata commit is not an ancestor of the signed replacement. Master keeps its
+original history; both release tags reference the signed replacement.
+LZ4 is published and verified before root:
 
 | Module | Module path | Signed annotated tag | Release title |
 | --- | --- | --- | --- |
@@ -124,7 +126,9 @@ publish an unmerged PR, a changed tree, or a head without successful release
 validation. No retained merge-queue artifact is required.
 
 Retries recover the signed commit from either existing module tag, checking its
-signature, publisher identity, message, sole landed parent and exact tree:
+signature, publisher identity, message, original parent and exact tree. Previously
+published signed children, including v1.21.0, remain valid for recovery and release
+note selection; retries reuse them without moving their tags:
 
 - Neither tag exists: create one signed release commit, then publish both tags.
 - One tag exists: reuse its verified signed commit for the missing module tag.
