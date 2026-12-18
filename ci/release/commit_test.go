@@ -34,6 +34,7 @@ func signingRepository(t *testing.T) (gitRepository, *trustedKey, string) {
 	git("config", "user.email", "original@example.invalid")
 	git("config", "commit.gpgsign", "false")
 	git("config", "tag.gpgsign", "false")
+	git("commit", "--allow-empty", "--no-gpg-sign", "-m", "previous source")
 	if err := os.WriteFile("source", []byte("validated release tree\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -71,7 +72,7 @@ func signingRepository(t *testing.T) (gitRepository, *trustedKey, string) {
 	return repo, key, source
 }
 
-func TestReleaseCommitSignsTheValidatedTree(t *testing.T) {
+func TestReleaseCommitReplacesTheValidatedMetadataCommit(t *testing.T) {
 	repo, key, source := signingRepository(t)
 	ctx := context.Background()
 	target, err := createReleaseCommit(ctx, repo, key, source, "1.21.0")
@@ -83,6 +84,18 @@ func TestReleaseCommitSignsTheValidatedTree(t *testing.T) {
 	}
 	if err := verifyReleaseCommit(ctx, repo, key, source, target, "1.21.0"); err != nil {
 		t.Fatal(err)
+	}
+	sourceParent, err := repo.git(ctx, "show", "-s", "--format=%P", source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetParent, err := repo.git(ctx, "show", "-s", "--format=%P", target)
+	if err != nil || targetParent != sourceParent {
+		t.Fatalf("release parent = %q, %v; want original parent %q", targetParent, err, sourceParent)
+	}
+	ancestor, err := repo.isAncestorOf(ctx, source, target)
+	if err != nil || ancestor {
+		t.Fatalf("original metadata commit must not be in release ancestry: ancestor=%t, err=%v", ancestor, err)
 	}
 	master, err := repo.resolve(ctx, "master")
 	if err != nil || master != source {
@@ -100,12 +113,38 @@ func TestReleaseCommitSignsTheValidatedTree(t *testing.T) {
 		t.Fatal("accepted a signature from another key")
 	}
 	tree, _ := repo.git(ctx, "rev-parse", source+"^{tree}")
-	unsigned, err := repo.git(ctx, "commit-tree", strings.TrimSpace(tree), "-p", source, "-m", releaseCommitMessage("1.21.0", source))
+	t.Setenv("GIT_AUTHOR_NAME", key.name)
+	t.Setenv("GIT_AUTHOR_EMAIL", key.email)
+	t.Setenv("GIT_COMMITTER_NAME", key.name)
+	t.Setenv("GIT_COMMITTER_EMAIL", key.email)
+	unsigned, err := repo.git(ctx, "commit-tree", strings.TrimSpace(tree), "-p", strings.TrimSpace(sourceParent), "-m", releaseCommitMessage("1.21.0", source))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := verifyReleaseCommit(ctx, repo, key, source, strings.TrimSpace(unsigned), "1.21.0"); err == nil {
-		t.Fatal("accepted an unsigned commit with another identity")
+	if err := verifyReleaseCommit(ctx, repo, key, source, strings.TrimSpace(unsigned), "1.21.0"); err == nil || !strings.Contains(err.Error(), "signature") {
+		t.Fatalf("expected signature failure for an otherwise matching unsigned commit: %v", err)
+	}
+}
+
+func TestReleaseCommitRejectsRootAndMergeSources(t *testing.T) {
+	repo, key, source := signingRepository(t)
+	ctx := context.Background()
+	tree, err := repo.git(ctx, "rev-parse", source+"^{tree}")
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := repo.git(ctx, "commit-tree", strings.TrimSpace(tree), "-m", "root source")
+	if err != nil {
+		t.Fatal(err)
+	}
+	merge, err := repo.git(ctx, "commit-tree", strings.TrimSpace(tree), "-p", source, "-p", strings.TrimSpace(root), "-m", "merge source")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, invalid := range []string{root, merge} {
+		if _, err := createReleaseCommit(ctx, repo, key, strings.TrimSpace(invalid), "1.21.0"); err == nil {
+			t.Fatal("accepted source without exactly one parent")
+		}
 	}
 }
 
@@ -120,37 +159,72 @@ func (a moduleTagAPI) tag(_ context.Context, name string) (tagInfo, bool, error)
 }
 
 func TestPartialPublicationReusesOneSignedCommitForBothModules(t *testing.T) {
-	repo, key, source := signingRepository(t)
-	ctx := context.Background()
-	target, err := createReleaseCommit(ctx, repo, key, source, "1.21.0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	candidates, _ := releaseCandidates("1.21.0")
-	remote := t.TempDir()
-	if _, err := repo.git(ctx, "init", "--bare", remote); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := repo.git(ctx, "remote", "add", "origin", remote); err != nil {
-		t.Fatal(err)
-	}
-	api := moduleTagAPI{tags: map[string]tagInfo{}}
-	for _, c := range candidates {
-		if _, err := key.signGit(ctx, "tag", "--sign", "--annotate", c.tag, target, "-m", c.title); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := repo.git(ctx, "push", "origin", "refs/tags/"+c.tag); err != nil {
-			t.Fatal(err)
-		}
-		api.tags[c.tag] = tagInfo{Target: target, Annotated: true, Verified: true}
-		got, err := existingReleaseTarget(ctx, repo, key, api, source, candidates)
-		if err != nil || got != target {
-			t.Fatalf("recovery target = %q, %v; want existing signed commit %s", got, err, target)
-		}
-	}
-	api.tags[candidates[1].tag] = tagInfo{Target: source, Annotated: true, Verified: true}
-	if _, err := existingReleaseTarget(ctx, repo, key, api, source, candidates); err == nil {
-		t.Fatal("accepted module tags pointing to different commits")
+	for _, layout := range []string{"replacement", "legacy-child"} {
+		t.Run(layout, func(t *testing.T) {
+			repo, key, source := signingRepository(t)
+			ctx := context.Background()
+			var target string
+			var err error
+			if layout == "legacy-child" {
+				tree, treeErr := repo.git(ctx, "rev-parse", source+"^{tree}")
+				if treeErr != nil {
+					t.Fatal(treeErr)
+				}
+				target, err = key.signGit(ctx, "commit-tree", "-S", strings.TrimSpace(tree), "-p", source, "-m", releaseCommitMessage("1.21.0", source))
+				target = strings.TrimSpace(target)
+			} else {
+				target, err = createReleaseCommit(ctx, repo, key, source, "1.21.0")
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			candidates, _ := releaseCandidates("1.21.0")
+			remote := t.TempDir()
+			if _, err := repo.git(ctx, "init", "--bare", remote); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := repo.git(ctx, "remote", "add", "origin", remote); err != nil {
+				t.Fatal(err)
+			}
+			api := moduleTagAPI{tags: map[string]tagInfo{}}
+			for _, c := range candidates {
+				if _, err := key.signGit(ctx, "tag", "--sign", "--annotate", c.tag, target, "-m", c.title); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := repo.git(ctx, "push", "origin", "refs/tags/"+c.tag); err != nil {
+					t.Fatal(err)
+				}
+				api.tags[c.tag] = tagInfo{Target: target, Annotated: true, Verified: true}
+				got, err := existingReleaseTarget(ctx, repo, key, api, source, candidates)
+				if err != nil || got != target {
+					t.Fatalf("recovery target = %q, %v; want existing signed commit %s", got, err, target)
+				}
+			}
+			api.tags[candidates[1].tag] = tagInfo{Target: source, Annotated: true, Verified: true}
+			if _, err := existingReleaseTarget(ctx, repo, key, api, source, candidates); err == nil {
+				t.Fatal("accepted module tags pointing to different commits")
+			}
+			// Both layouts must remain usable as the preceding release for new replacements.
+			tree, err := repo.git(ctx, "rev-parse", source+"^{tree}")
+			if err != nil {
+				t.Fatal(err)
+			}
+			nextSource, err := repo.git(ctx, "commit-tree", strings.TrimSpace(tree), "-p", source, "-m", "next release metadata")
+			if err != nil {
+				t.Fatal(err)
+			}
+			nextTarget, err := createReleaseCommit(ctx, repo, key, strings.TrimSpace(nextSource), "1.22.0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, previous := range candidates {
+				next, _ := newCandidate(previous.module, "1.22.0")
+				got, err := previousTag(ctx, repo, key, next, nextTarget)
+				if err != nil || got != previous.tag {
+					t.Fatalf("notes start = %q, %v; want %s", got, err, previous.tag)
+				}
+			}
+		})
 	}
 }
 
@@ -190,7 +264,11 @@ func TestPreviousTagIgnoresUnrelatedAndUnsignedPublisherCommits(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	unrelated, err := repo.git(ctx, "commit-tree", strings.TrimSpace(tree), "-m", "unrelated history")
+	unrelatedRoot, err := repo.git(ctx, "commit-tree", strings.TrimSpace(tree), "-m", "unrelated root")
+	if err != nil {
+		t.Fatal(err)
+	}
+	unrelated, err := repo.git(ctx, "commit-tree", strings.TrimSpace(tree), "-p", strings.TrimSpace(unrelatedRoot), "-m", "unrelated source")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -297,22 +297,24 @@ func previousTag(ctx context.Context, repo gitRepository, key *trustedKey, c can
 		}
 		// Publisher commits live only under the tags. Their validated source,
 		// rather than the signed commit itself, must precede this release.
-		parents, err := repo.git(ctx, "show", "-s", "--format=%P", commit)
+		sourceOutput, err := repo.git(ctx, "show", "-s", "--format=%(trailers:key=Validated-source,valueonly)", commit)
 		if err != nil {
 			return "", err
 		}
-		sources := strings.Fields(parents)
-		if len(sources) != 1 {
+		source := strings.TrimSpace(sourceOutput)
+		if validateSHA(source) != nil {
 			continue
 		}
-		ancestor, err = repo.isAncestorOf(ctx, sources[0], target)
+		version := strings.TrimPrefix(strings.TrimPrefix(previous.name, "lz4/"), "v")
+		if (gitTagVerifier{repo: repo, key: key}).verifyLocalTag(ctx, previous.name) != nil ||
+			verifyReleaseCommit(ctx, repo, key, source, commit, version) != nil {
+			continue
+		}
+		ancestor, err = repo.isAncestorOf(ctx, source, target)
 		if err != nil {
 			return "", err
 		}
-		version := strings.TrimPrefix(strings.TrimPrefix(previous.name, "lz4/"), "v")
-		if ancestor &&
-			(gitTagVerifier{repo: repo, key: key}).verifyLocalTag(ctx, previous.name) == nil &&
-			verifyReleaseCommit(ctx, repo, key, sources[0], commit, version) == nil {
+		if ancestor {
 			return previous.name, nil
 		}
 	}

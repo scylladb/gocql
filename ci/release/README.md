@@ -11,7 +11,7 @@ release/VERSION PR -- full release checks --> required review --> merge
 trusted closed-PR event -- verify existing validation and landed tree |
                               |
                               v
-                  publisher-signed commit, identical tree
+                  publisher-signed replacement, same parent and tree
                               |
                               v
                   publish LZ4 --> publish root --> publish docs
@@ -44,9 +44,10 @@ one shared signed commit:
 - `validate-source` checks the exact PR/queue candidate before landing.
 - `gate` repeats blocker, key and remote-state checks after the release matrix.
 - `publish` creates a commit signed with the embedded publisher trust anchor.
-  Its sole parent is the landed source, its tree is identical, and both author
+  It replaces the landed metadata commit with the same parent and tree, so the
+  original metadata commit is absent from the release's ancestry. Both author
   and committer use the signing key's identity. Both signed annotated tags point
-  to that commit. The commit is published through the tags; no branch is pushed.
+  to the replacement. The commit is published through the tags; no branch is pushed.
 
 Retries recover the same signed commit from either existing module tag, checking
 its trusted signature, identity, message, parent and tree. Conflicting tags or
@@ -54,6 +55,11 @@ unsigned commits fail. Each tag must be annotated, signed by the embedded key,
 verified by GitHub and target that same signed commit. GitHub must also report
 the commit as verified with the trusted publisher name and email before a
 Release is created. Matching tags and Releases are reused; existing tags never move.
+
+Recovery also accepts the former signed-child layout used by v1.21.0. Preceding
+release selection reads each signed commit's `Validated-source` trailer, verifies
+its parent, tree, identity and signature against that source, and requires the
+source to precede the new release. Both layouts remain valid note boundaries.
 
 The trusted certificate and fingerprint are embedded into the publisher binary.
 Go proxies and checksum databases cache module tags, so publication preserves

@@ -15,15 +15,34 @@ func releaseCommitMessage(version, source string) string {
 	return fmt.Sprintf("Release v%s\n\nValidated-source: %s", version, source)
 }
 
-// The signed commit has the validated source as its sole parent and the same
-// tree. Publishing it through the module tags never rewrites master or includes
-// changes that landed after release validation.
+func releaseSourceParent(ctx context.Context, repo gitRepository, source string) (string, error) {
+	if err := validateSHA(source); err != nil {
+		return "", err
+	}
+	parents, err := repo.git(ctx, "show", "-s", "--format=%P", source)
+	if err != nil {
+		return "", err
+	}
+	values := strings.Fields(parents)
+	if len(values) != 1 {
+		return "", fmt.Errorf("validated release source must have exactly one parent")
+	}
+	return values[0], nil
+}
+
+// Replace the validated metadata commit with a publisher-signed commit having
+// the same parent and tree. Publishing it through the module tags leaves master
+// intact and excludes the original metadata commit from the release's ancestry.
 func createReleaseCommit(ctx context.Context, repo gitRepository, key *trustedKey, source, version string) (string, error) {
+	parent, err := releaseSourceParent(ctx, repo, source)
+	if err != nil {
+		return "", err
+	}
 	tree, err := repo.git(ctx, "rev-parse", source+"^{tree}")
 	if err != nil {
 		return "", err
 	}
-	result, err := key.signGit(ctx, "commit-tree", "-S", strings.TrimSpace(tree), "-p", source, "-m", releaseCommitMessage(version, source))
+	result, err := key.signGit(ctx, "commit-tree", "-S", strings.TrimSpace(tree), "-p", parent, "-m", releaseCommitMessage(version, source))
 	if err != nil {
 		return "", fmt.Errorf("create signed release commit: %w", err)
 	}
@@ -38,12 +57,18 @@ func verifyReleaseCommit(ctx context.Context, repo gitRepository, key *trustedKe
 	if err := validateSHA(target); err != nil {
 		return err
 	}
+	parent, err := releaseSourceParent(ctx, repo, source)
+	if err != nil {
+		return err
+	}
 	parents, err := repo.git(ctx, "show", "-s", "--format=%P", target)
 	if err != nil {
 		return err
 	}
-	if strings.TrimSpace(parents) != source {
-		return fmt.Errorf("release commit must have validated source %s as its sole parent", source)
+	// Already published children (including v1.21.0) remain immutable and can
+	// still be recovered. New releases always copy the source's original parent.
+	if got := strings.TrimSpace(parents); got != parent && got != source {
+		return fmt.Errorf("release commit must preserve the validated source's sole parent (or use the legacy child layout)")
 	}
 	sourceTree, err := repo.git(ctx, "rev-parse", source+"^{tree}")
 	if err != nil {

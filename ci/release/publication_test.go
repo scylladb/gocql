@@ -118,9 +118,13 @@ func TestPublishRecoversAfterFirstTagAndUsesPreviousReleaseForNotes(t *testing.T
 	trustedPublicKey, trustedFingerprint = []byte(public), []byte(key.fingerprint)
 	t.Cleanup(func() { trustedPublicKey, trustedFingerprint = originalPublic, originalFingerprint })
 	remote := t.TempDir()
+	parent, err := releaseSourceParent(ctx, repo, source)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, args := range [][]string{
 		{"init", "--bare", remote}, {"remote", "add", "origin", remote},
-		{"tag", "v1.20.0", source}, {"tag", "lz4/v1.20.0", source},
+		{"tag", "v1.20.0", parent}, {"tag", "lz4/v1.20.0", parent},
 		{"push", "origin", "master", "--tags"},
 	} {
 		if _, err := repo.git(ctx, args...); err != nil {
