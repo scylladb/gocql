@@ -2961,10 +2961,11 @@ func TestUnmarshalListFastPathElemTypeMismatch(t *testing.T) {
 // slice type must allocate less than the generic path does for the same element
 // type (a named slice type), which only holds if Unmarshal took the fast path.
 func TestUnmarshalListFastPathTaken(t *testing.T) {
+	type namedInt8s []int8
 	const n = 32
 	strs, i64s, i32s, ints := make([]string, n), make([]int64, n), make([]int32, n), make([]int, n)
 	f64s, f32s, bools, blobs := make([]float64, n), make([]float32, n), make([]bool, n), make([][]byte, n)
-	i16s, times, uuids := make([]int16, n), make([]time.Time, n), make([]UUID, n)
+	i16s, i8s, times, uuids := make([]int16, n), make([]int8, n), make([]time.Time, n), make([]UUID, n)
 	for i := range n {
 		strs[i], i64s[i], blobs[i] = "abc", int64(i)<<40, []byte{1, 2}
 		times[i], uuids[i] = time.UnixMilli(int64(i)<<30).UTC(), TimeUUID()
@@ -2986,6 +2987,7 @@ func TestUnmarshalListFastPathTaken(t *testing.T) {
 		{"boolean", TypeBoolean, bools, func() any { return new([]bool) }, func() any { return new(namedBools) }},
 		{"blob", TypeBlob, blobs, func() any { return new([][]byte) }, func() any { return new(namedBlobs) }},
 		{"smallint", TypeSmallInt, i16s, func() any { return new([]int16) }, func() any { return new(namedInt16s) }},
+		{"tinyint", TypeTinyInt, i8s, func() any { return new([]int8) }, func() any { return new(namedInt8s) }},
 		{"timestamp", TypeTimestamp, times, func() any { return new([]time.Time) }, func() any { return new(namedTimes) }},
 		{"uuid", TypeUUID, uuids, func() any { return new([]UUID) }, func() any { return new(namedUUIDs) }},
 	}
@@ -3062,6 +3064,7 @@ func TestUnmarshalListFastPathElementSizeError(t *testing.T) {
 		want string
 	}{
 		{TypeBoolean, new([]bool), "expected 1-byte boolean element"},
+		{TypeTinyInt, new([]int8), "expected 1-byte tinyint element"},
 		{TypeSmallInt, new([]int16), "expected 2-byte smallint element"},
 		{TypeInt, new([]int32), "expected 4-byte int element"},
 		{TypeInt, new([]int), "expected 4-byte int element"},

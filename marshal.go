@@ -919,6 +919,45 @@ func unmarshalDuration(data []byte, value any) error {
 	return nil
 }
 
+// allocCollBuf allocates a collection buffer, writes the element count header,
+// and returns the buffer along with the start offset for element data.
+func allocCollBuf(total, n int) (buf []byte, off int) {
+	buf = make([]byte, total)
+	binary.BigEndian.PutUint32(buf, uint32(n))
+	return buf, 4
+}
+
+// putLen writes a 4-byte length prefix and returns the new offset.
+func putLen(buf []byte, off int, length int) int {
+	binary.BigEndian.PutUint32(buf[off:], uint32(length))
+	return off + 4
+}
+
+// writeStr writes a length-prefixed string and returns the new offset.
+func writeStr(buf []byte, off int, s string) int {
+	off = putLen(buf, off, len(s))
+	copy(buf[off:], s)
+	return off + len(s)
+}
+
+// writeBytes writes a length-prefixed []byte (or CQL null if nil) and returns the new offset.
+func writeBytes(buf []byte, off int, b []byte) int {
+	if b == nil {
+		binary.BigEndian.PutUint32(buf[off:], math.MaxUint32)
+		return off + 4
+	}
+	off = putLen(buf, off, len(b))
+	copy(buf[off:], b)
+	return off + len(b)
+}
+
+func checkMarshalLen(n int) (int, error) {
+	if err := checkCollectionSize(n); err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
 // checkCollectionSize rejects counts the wire format cannot carry. Callers that
 // presize a buffer from the count must run it first, so an oversized count fails
 // before any allocation.
@@ -994,6 +1033,54 @@ func marshalList(info CollectionType, value any) ([]byte, error) {
 				return nil, nil
 			}
 			return marshalListInt64(vec)
+		}
+	}
+
+	// Fast path: type-switch on concrete slice types for common variable-length
+	// CQL element types. These bypass reflect and per-element Marshal entirely.
+	// List wire format: [4-byte count] + N × ([4-byte elem-len] + [elem-bytes])
+	switch collectionElemType(info.Elem) {
+	case TypeVarchar, TypeText, TypeAscii:
+		if v, ok := value.([]string); ok {
+			if v == nil {
+				return nil, nil
+			}
+			return marshalListString(v)
+		}
+	case TypeBoolean:
+		if v, ok := value.([]bool); ok {
+			if v == nil {
+				return nil, nil
+			}
+			return marshalListBool(v)
+		}
+	case TypeBlob:
+		if v, ok := value.([][]byte); ok {
+			if v == nil {
+				return nil, nil
+			}
+			return marshalListBytes(v)
+		}
+	case TypeSmallInt:
+		if v, ok := value.([]int16); ok {
+			if v == nil {
+				return nil, nil
+			}
+			return marshalListInt16(v)
+		}
+	case TypeTinyInt:
+		if v, ok := value.([]int8); ok {
+			if v == nil {
+				return nil, nil
+			}
+			return marshalListInt8(v)
+		}
+	case TypeUUID, TypeTimeUUID:
+		if v, ok := value.([]UUID); ok {
+			if v == nil {
+				return nil, nil
+			}
+			return marshalListUUID(v)
 		}
 	}
 
@@ -1135,6 +1222,11 @@ func unmarshalListFast(info CollectionType, data []byte, value any) error {
 			return errFastPathNotApplicable
 		}
 		return unmarshalListInt16(info, data, v)
+	case *[]int8:
+		if elemTyp != TypeTinyInt {
+			return errFastPathNotApplicable
+		}
+		return unmarshalListInt8(info, data, v)
 	case *[]time.Time:
 		if elemTyp != TypeTimestamp && elemTyp != TypeDate {
 			return errFastPathNotApplicable
@@ -1351,6 +1443,40 @@ func unmarshalListInt16(info CollectionType, data []byte, dst *[]int16) error {
 			return unmarshalErrorf("unmarshal list: expected 2-byte smallint element, got %d bytes at index %d", len(elem), i)
 		}
 		s[i] = int16(elem[0])<<8 | int16(elem[1])
+	}
+	*dst = s
+	return nil
+}
+
+func unmarshalListInt8(info CollectionType, data []byte, dst *[]int8) error {
+	if data == nil {
+		*dst = nil
+		return nil
+	}
+	n, data, err := readListHeader(data)
+	if err != nil {
+		return err
+	}
+	var s []int8
+	if n == 0 {
+		s = make([]int8, 0)
+	} else {
+		s = make([]int8, n)
+	}
+	for i := 0; i < n; i++ {
+		var elem []byte
+		elem, data, err = readListElement(data)
+		if err != nil {
+			return err
+		}
+		if len(elem) == 0 {
+			s[i] = 0
+			continue
+		}
+		if len(elem) != 1 {
+			return unmarshalErrorf("unmarshal list: expected 1-byte tinyint element, got %d bytes at index %d", len(elem), i)
+		}
+		s[i] = int8(elem[0])
 	}
 	*dst = s
 	return nil
@@ -4089,4 +4215,98 @@ func wrapUnmarshalError(err error, msg string) UnmarshalError {
 
 func wrapUnmarshalErrorf(err error, format string, a ...any) UnmarshalError {
 	return UnmarshalError{msg: fmt.Sprintf(format, a...), cause: err}
+}
+
+// --- Collection marshal fast paths ---
+
+func marshalListString(list []string) ([]byte, error) {
+	n, err := checkMarshalLen(len(list))
+	if err != nil {
+		return nil, err
+	}
+	total := 4 + 4*len(list)
+	for _, s := range list {
+		total += len(s)
+	}
+	buf, off := allocCollBuf(total, n)
+	for _, s := range list {
+		off = writeStr(buf, off, s)
+	}
+	return buf, nil
+}
+
+func marshalListBool(list []bool) ([]byte, error) {
+	n, err := checkMarshalLen(len(list))
+	if err != nil {
+		return nil, err
+	}
+	buf, off := allocCollBuf(4+n*(4+1), n)
+	for _, b := range list {
+		off = putLen(buf, off, 1)
+		if b {
+			buf[off] = 1
+		}
+		off++
+	}
+	return buf, nil
+}
+
+func marshalListBytes(list [][]byte) ([]byte, error) {
+	n, err := checkMarshalLen(len(list))
+	if err != nil {
+		return nil, err
+	}
+	total := 4 + 4*len(list)
+	for _, b := range list {
+		if b != nil {
+			total += len(b)
+		}
+	}
+	buf, off := allocCollBuf(total, n)
+	for _, b := range list {
+		off = writeBytes(buf, off, b)
+	}
+	return buf, nil
+}
+
+func marshalListInt16(list []int16) ([]byte, error) {
+	n, err := checkMarshalLen(len(list))
+	if err != nil {
+		return nil, err
+	}
+	buf, off := allocCollBuf(4+n*(4+2), n)
+	for _, v := range list {
+		off = putLen(buf, off, 2)
+		binary.BigEndian.PutUint16(buf[off:], uint16(v))
+		off += 2
+	}
+	return buf, nil
+}
+
+func marshalListInt8(list []int8) ([]byte, error) {
+	n, err := checkMarshalLen(len(list))
+	if err != nil {
+		return nil, err
+	}
+	buf, off := allocCollBuf(4+n*(4+1), n)
+	for _, v := range list {
+		off = putLen(buf, off, 1)
+		buf[off] = byte(v)
+		off++
+	}
+	return buf, nil
+}
+
+func marshalListUUID(list []UUID) ([]byte, error) {
+	n, err := checkMarshalLen(len(list))
+	if err != nil {
+		return nil, err
+	}
+	buf, off := allocCollBuf(4+n*(4+16), n)
+	for _, v := range list {
+		off = putLen(buf, off, 16)
+		copy(buf[off:], v[:])
+		off += 16
+	}
+	return buf, nil
 }
