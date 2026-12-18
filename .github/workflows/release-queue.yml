@@ -18,6 +18,7 @@ jobs:
     uses: ./.github/workflows/label-release-notes.yml
     permissions:
       contents: read
+      issues: write
       pull-requests: write
 
   candidate:
