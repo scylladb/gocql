@@ -47,7 +47,9 @@ func TestCCM(t *testing.T) {
 		t.Fatal("node1 is not up")
 	}
 
-	NodeDown("node1")
+	if err := NodeDown("node1"); err != nil {
+		t.Fatalf("stop node1: %v", err)
+	}
 	status, err = Status()
 	if err != nil {
 		t.Fatal(err)
@@ -59,7 +61,9 @@ func TestCCM(t *testing.T) {
 		t.Fatal("node1 is not down")
 	}
 
-	NodeUp("node1")
+	if err := NodeUp("node1"); err != nil {
+		t.Fatalf("restart node1: %v", err)
+	}
 	status, err = Status()
 	if err != nil {
 		t.Fatal(err)
