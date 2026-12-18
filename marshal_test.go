@@ -178,6 +178,223 @@ func equalStringPointerSlice(leftList, rightList []*string) bool {
 	return true
 }
 
+// --- Collection marshal benchmarks ---
+
+func makeListType(elemTyp Type) CollectionType {
+	return CollectionType{
+		NativeType: NativeType{proto: protoVersion4, typ: TypeList},
+		Elem:       NativeType{proto: protoVersion4, typ: elemTyp},
+	}
+}
+
+func BenchmarkMarshalListString(b *testing.B) {
+	for _, n := range []int{10, 100, 1000} {
+		b.Run(fmt.Sprintf("n=%d", n), func(b *testing.B) {
+			b.ReportAllocs()
+			info := makeListType(TypeVarchar)
+			list := make([]string, n)
+			for i := range list {
+				list[i] = "value-" + fmt.Sprint(i)
+			}
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if _, err := Marshal(info, list); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkMarshalListBool(b *testing.B) {
+	for _, n := range []int{10, 100, 1000} {
+		b.Run(fmt.Sprintf("n=%d", n), func(b *testing.B) {
+			b.ReportAllocs()
+			info := makeListType(TypeBoolean)
+			list := make([]bool, n)
+			for i := range list {
+				list[i] = i%2 == 0
+			}
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if _, err := Marshal(info, list); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkMarshalListBytes(b *testing.B) {
+	for _, n := range []int{10, 100, 1000} {
+		b.Run(fmt.Sprintf("n=%d", n), func(b *testing.B) {
+			b.ReportAllocs()
+			info := makeListType(TypeBlob)
+			list := make([][]byte, n)
+			for i := range list {
+				list[i] = []byte("blob-" + fmt.Sprint(i))
+			}
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if _, err := Marshal(info, list); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkMarshalListInt16(b *testing.B) {
+	for _, n := range []int{10, 100, 1000} {
+		b.Run(fmt.Sprintf("n=%d", n), func(b *testing.B) {
+			b.ReportAllocs()
+			info := makeListType(TypeSmallInt)
+			list := make([]int16, n)
+			for i := range list {
+				list[i] = int16(i)
+			}
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if _, err := Marshal(info, list); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkMarshalListInt8(b *testing.B) {
+	for _, n := range []int{10, 100, 1000} {
+		b.Run(fmt.Sprintf("n=%d", n), func(b *testing.B) {
+			b.ReportAllocs()
+			info := makeListType(TypeTinyInt)
+			list := make([]int8, n)
+			for i := range list {
+				list[i] = int8(i)
+			}
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if _, err := Marshal(info, list); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkMarshalListUUID(b *testing.B) {
+	for _, n := range []int{10, 100, 1000} {
+		b.Run(fmt.Sprintf("n=%d", n), func(b *testing.B) {
+			b.ReportAllocs()
+			info := makeListType(TypeUUID)
+			list := make([]UUID, n)
+			for i := range list {
+				list[i] = UUID{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, byte(i >> 8), byte(i)}
+			}
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if _, err := Marshal(info, list); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+// --- Collection marshal differential tests ---
+// Verify that the fast path produces byte-identical output to the generic path.
+
+// namedStrings, namedBools, namedInt16s and namedUUIDs are declared with the
+// unmarshal differential tests below.
+type namedBytes [][]byte
+type namedInt8s []int8
+
+func TestMarshalListDifferential(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		info    TypeInfo
+		fastVal any
+		genVal  any
+	}{
+		{
+			name:    "string/varchar",
+			info:    makeListType(TypeVarchar),
+			fastVal: []string{"hello", "world", "", "a", "bb", "ccc"},
+			genVal:  namedStrings{"hello", "world", "", "a", "bb", "ccc"},
+		},
+		{
+			name:    "string/text",
+			info:    makeListType(TypeText),
+			fastVal: []string{"hello", "world"},
+			genVal:  namedStrings{"hello", "world"},
+		},
+		{
+			name:    "string/ascii",
+			info:    makeListType(TypeAscii),
+			fastVal: []string{"hello", "world"},
+			genVal:  namedStrings{"hello", "world"},
+		},
+		{
+			name:    "bool",
+			info:    makeListType(TypeBoolean),
+			fastVal: []bool{true, false, true},
+			genVal:  namedBools{true, false, true},
+		},
+		{
+			name:    "blob",
+			info:    makeListType(TypeBlob),
+			fastVal: [][]byte{nil, {}, {0x01, 0x02}, {0xff}},
+			genVal:  namedBytes{nil, {}, {0x01, 0x02}, {0xff}},
+		},
+		{
+			name:    "int16",
+			info:    makeListType(TypeSmallInt),
+			fastVal: []int16{0, 1, -1, 32767, -32768},
+			genVal:  namedInt16s{0, 1, -1, 32767, -32768},
+		},
+		{
+			name:    "int8",
+			info:    makeListType(TypeTinyInt),
+			fastVal: []int8{0, 1, -1, 127, -128},
+			genVal:  namedInt8s{0, 1, -1, 127, -128},
+		},
+		{
+			name:    "uuid",
+			info:    makeListType(TypeUUID),
+			fastVal: []UUID{{}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}},
+			genVal:  namedUUIDs{{}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}},
+		},
+		{
+			name:    "empty list",
+			info:    makeListType(TypeVarchar),
+			fastVal: []string{},
+			genVal:  namedStrings{},
+		},
+		{
+			name:    "nil list",
+			info:    makeListType(TypeVarchar),
+			fastVal: []string(nil),
+			genVal:  namedStrings(nil),
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			fastData, fastErr := Marshal(tc.info, tc.fastVal)
+			genData, genErr := Marshal(tc.info, tc.genVal)
+
+			if fastErr != nil || genErr != nil {
+				t.Fatalf("fast err=%v gen err=%v", fastErr, genErr)
+			}
+			if !bytes.Equal(fastData, genData) {
+				t.Errorf("fast path output differs from generic path\nfast: %v\ngen:  %v", fastData, genData)
+			}
+		})
+	}
+}
+
 func TestMarshalList(t *testing.T) {
 	t.Parallel()
 
@@ -2735,6 +2952,27 @@ func TestUnmarshalListFastPathMatchesReflect(t *testing.T) {
 			data:  buildCQLListWithNulls([]byte{0, 5}, nil),
 			dst:   func() any { return new([]int16) },
 			named: func() any { return new(namedInt16s) },
+		},
+		{
+			name:  "int8 with null element",
+			info:  mk(TypeTinyInt),
+			data:  buildCQLListWithNulls([]byte{0x7F}, nil),
+			dst:   func() any { return new([]int8) },
+			named: func() any { return new(namedInt8s) },
+		},
+		{
+			name:  "int8 negative and empty elements",
+			info:  mk(TypeTinyInt),
+			data:  buildCQLListWithNulls([]byte{0x80}, []byte{}),
+			dst:   func() any { return new([]int8) },
+			named: func() any { return new(namedInt8s) },
+		},
+		{
+			name:  "int8 empty list",
+			info:  mk(TypeTinyInt),
+			data:  buildCQLList(),
+			dst:   func() any { return new([]int8) },
+			named: func() any { return new(namedInt8s) },
 		},
 		{
 			name:  "bool with null element",
