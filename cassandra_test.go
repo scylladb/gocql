@@ -2574,7 +2574,9 @@ func TestGetKeyspaceMetadata(t *testing.T) {
 }
 
 func TestSessionMetadataAPIs(t *testing.T) {
-	t.Parallel()
+	// Keep this test sequential: creating and dropping materialized views while
+	// other tests change the schema can prevent Cassandra from reaching schema
+	// agreement and cause unrelated tests to time out.
 
 	session := createSession(t)
 	defer session.Close()
