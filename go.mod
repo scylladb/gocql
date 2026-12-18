@@ -24,7 +24,6 @@ require (
 	github.com/santhosh-tekuri/jsonschema/v6 v6.0.3
 	github.com/scylladb/gocql/lz4 v1.19.0
 	go.yaml.in/yaml/v4 v4.0.0
-	golang.org/x/net v0.65.0
 	golang.org/x/sync v0.25.0
 	gopkg.in/inf.v0 v0.9.1
 )

@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/gocql/gocql/internal/yaml"
+	yaml "go.yaml.in/yaml/v4"
 )
 
 type workflow struct {
@@ -18,7 +18,7 @@ type workflow struct {
 			Default any
 			Type    string
 		}
-	} `json:"on"`
+	} `yaml:"on"`
 	Permissions map[string]string
 	Jobs        map[string]job
 }
