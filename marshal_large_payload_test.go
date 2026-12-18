@@ -4,6 +4,7 @@ package gocql
 
 import (
 	"bytes"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -16,6 +17,8 @@ func TestCollectionFastPathsLargePayloadsMatchGeneric(t *testing.T) {
 	type namedStrings []string
 	type namedBlobs [][]byte
 	type namedUUIDs []UUID
+	type namedMapStrBlob map[string][]byte
+	type namedMapStrInt64 map[string]int64
 
 	big := strings.Repeat("x", marshalBufMaxCap+1)
 	small := "x"
@@ -23,12 +26,22 @@ func TestCollectionFastPathsLargePayloadsMatchGeneric(t *testing.T) {
 	for i := range uuids {
 		uuids[i][0], uuids[i][15] = byte(i), byte(i>>8)
 	}
+	bigMap := make(map[string]int64, 5000) // ~100 KiB encoded
+	for i := range 5000 {
+		bigMap[fmt.Sprintf("key-%05d", i)] = int64(i)
+	}
 
 	nt := func(typ Type) NativeType { return NativeType{proto: protoVersion4, typ: typ} }
 	listOf := func(e Type) CollectionType { return CollectionType{NativeType: nt(TypeList), Elem: nt(e)} }
+	mapOf := func(k, e Type) CollectionType {
+		return CollectionType{NativeType: nt(TypeMap), Key: nt(k), Elem: nt(e)}
+	}
 
 	if _, err := marshalListUUID(uuids); err != nil {
 		t.Fatalf("large list<uuid> fast path: %v", err)
+	}
+	if _, err := marshalMapStringInt64(bigMap); err != nil {
+		t.Fatalf("large map<text,bigint> fast path: %v", err)
 	}
 
 	for _, tc := range []struct {
@@ -40,6 +53,8 @@ func TestCollectionFastPathsLargePayloadsMatchGeneric(t *testing.T) {
 		{"list<text>", listOf(TypeVarchar), []string{big, small}, namedStrings{big, small}},
 		{"list<blob>", listOf(TypeBlob), [][]byte{[]byte(big), nil}, namedBlobs{[]byte(big), nil}},
 		{"list<uuid>", listOf(TypeUUID), uuids, namedUUIDs(uuids)},
+		{"map<text,blob>", mapOf(TypeVarchar, TypeBlob), map[string][]byte{"k": []byte(big)}, namedMapStrBlob{"k": []byte(big)}},
+		{"map<text,bigint>", mapOf(TypeVarchar, TypeBigInt), bigMap, namedMapStrInt64(bigMap)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := Marshal(tc.info, tc.fast)
