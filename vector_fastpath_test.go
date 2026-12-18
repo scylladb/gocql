@@ -664,6 +664,42 @@ func TestVectorTypeNewWithErrorNilSubType(t *testing.T) {
 	}
 }
 
+// A hand-built vector type may leave SubType nil: every entry point must
+// return an error, not panic, and null must still round-trip.
+func TestVectorNilSubTypeReturnsError(t *testing.T) {
+	top := VectorType{NativeType: NativeType{proto: protoVersion4, typ: TypeCustom}, Dimensions: 3}
+	nested := VectorType{NativeType: top.NativeType, SubType: VectorType{NativeType: top.NativeType, Dimensions: 2}, Dimensions: 3}
+	data := make([]byte, 24)
+	for _, value := range []any{[]float32{1, 2, 3}, []int32{1, 2, 3}, []string{"a", "b", "c"}} {
+		if _, err := Marshal(top, value); err == nil {
+			t.Errorf("Marshal(%T) with no element type: expected an error", value)
+		}
+	}
+	if _, err := Marshal(nested, [][]float32{{1, 2}, {3, 4}, {5, 6}}); err == nil {
+		t.Error("Marshal of a nested vector with no element type: expected an error")
+	}
+	for _, dst := range []any{new([]float32), new([]int32), new([]string), new(any)} {
+		if err := Unmarshal(top, data, dst); err == nil {
+			t.Errorf("Unmarshal into %T with no element type: expected an error", dst)
+		}
+	}
+	if err := Unmarshal(nested, data, new([][]float32)); err == nil {
+		t.Error("Unmarshal of a nested vector with no element type: expected an error")
+	}
+	if b, err := Marshal(top, nil); err != nil || b != nil {
+		t.Errorf("Marshal(nil) = %v, %v; want nil, nil", b, err)
+	}
+	if err := Unmarshal(top, nil, new([]float32)); err != nil {
+		t.Errorf("Unmarshal(null) = %v; want nil", err)
+	}
+	if z := top.Zero(); z != nil {
+		t.Errorf("Zero() = %v; want nil", z)
+	}
+	if _, err := goType(top); err == nil {
+		t.Error("goType: expected an error for a vector with no element type")
+	}
+}
+
 // Named slice types skip the concrete-type fast paths and take the generic encoder.
 type (
 	genericInt32s []int32

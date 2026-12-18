@@ -1007,6 +1007,10 @@ func marshalVector(info VectorType, value any) ([]byte, error) {
 	} else if _, ok := value.(unsetColumn); ok {
 		return nil, nil
 	}
+	// A hand-built VectorType may leave SubType nil; there is no element encoding to use.
+	if info.Dimensions > 0 && info.SubType == nil {
+		return nil, marshalErrorf("marshal vector: vector type has no element type")
+	}
 
 	dim := info.Dimensions
 
@@ -1172,6 +1176,9 @@ func unmarshalVector(info VectorType, data []byte, value any) error {
 	// occupy, so it bounds the count; unmarshalList does the same.
 	if info.Dimensions < 0 {
 		return unmarshalErrorf("unmarshal vector: negative dimensions %d", info.Dimensions)
+	}
+	if info.Dimensions > 0 && data != nil && info.SubType == nil {
+		return unmarshalErrorf("unmarshal vector: vector type has no element type")
 	}
 	// Nothing allocates at zero dimensions, so the bound has nothing to do -- and
 	// vectorElemMinSize would dereference a SubType a caller of Unmarshal is free to
@@ -1598,6 +1605,9 @@ func unmarshalVectorUUID(data []byte, dim int, dst *[]UUID) error {
 //
 // Reference: https://github.com/apache/cassandra/blob/trunk/src/java/org/apache/cassandra/db/marshal/VectorType.java
 func isVectorVariableLengthType(elemType TypeInfo) bool {
+	if elemType == nil { // a nested vector without an element type; decoding it reports that
+		return false
+	}
 	switch elemType.Type() {
 	case TypeVarchar, TypeAscii, TypeBlob, TypeText,
 		TypeCounter,
@@ -2748,6 +2758,9 @@ type VectorType struct {
 
 // Zero returns the zero value for the vector CQL type.
 func (v VectorType) Zero() any {
+	if v.SubType == nil {
+		return nil
+	}
 	sub := v.SubType
 	// shortcut: a nested vector resolves its element type from the inner type's
 	// custom string, as master did, so only a type that carries one decodes into
