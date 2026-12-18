@@ -35,6 +35,7 @@ import (
 	"reflect"
 	"runtime"
 	"slices"
+	"sync"
 	"time"
 	"unsafe"
 
@@ -70,6 +71,67 @@ var (
 var (
 	ErrorUDTUnavailable = errors.New("UDT are not available on protocols less than 3, please update config")
 )
+
+// marshalBufPool is a sync.Pool of *bytes.Buffer used by collection and vector
+// marshal functions to avoid allocating a new Buffer on every call.
+//
+// Lifecycle: marshalList/marshalMap/marshalVector call getMarshalBuf to get a
+// pooled buffer, write the serialized data into it, then call finishMarshalBuf
+// which returns the data as a []byte that never aliases pooled storage (see
+// finishMarshalBuf for the small-copy / large-transfer split).
+var marshalBufPool = sync.Pool{
+	New: func() interface{} {
+		return &bytes.Buffer{}
+	},
+}
+
+// marshalBufMaxCap is the maximum capacity of a buffer that will be returned
+// to the pool. Buffers larger than this are left for GC to avoid holding
+// excessive memory in the pool from occasional large payloads.
+const marshalBufMaxCap = 64 * 1024 // 64 KiB
+
+// getMarshalBuf returns a *bytes.Buffer from the pool, reset and optionally
+// pre-grown to the given size hint. If sizeHint <= 0, no pre-grow is done.
+func getMarshalBuf(sizeHint int) *bytes.Buffer {
+	buf := marshalBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	if sizeHint > 0 {
+		buf.Grow(sizeHint)
+	}
+	return buf
+}
+
+// putMarshalBuf returns a *bytes.Buffer to the pool. Buffers whose capacity
+// exceeds marshalBufMaxCap are discarded to prevent the pool from holding
+// oversized allocations.
+func putMarshalBuf(buf *bytes.Buffer) {
+	if buf == nil {
+		return
+	}
+	if buf.Cap() > marshalBufMaxCap {
+		return // let GC collect oversized buffers
+	}
+	marshalBufPool.Put(buf)
+}
+
+// finishMarshalBuf returns the completed bytes of buf and releases buf.
+//
+// If buf's capacity is at most marshalBufMaxCap, the bytes are copied into a
+// right-sized slice and buf goes back to the pool, so the result never aliases
+// pooled storage. If the capacity is larger, buf would be dropped by
+// putMarshalBuf anyway, so its backing storage is handed to the caller as-is
+// (no second copy) and is never pooled or reused. The split is on capacity, not
+// length, so a short output in an oversized buffer is also transferred.
+func finishMarshalBuf(buf *bytes.Buffer) []byte {
+	if buf.Cap() > marshalBufMaxCap {
+		b := buf.Bytes()
+		return b[:len(b):len(b)]
+	}
+	result := make([]byte, buf.Len())
+	copy(result, buf.Bytes())
+	putMarshalBuf(buf)
+	return result
+}
 
 // Marshaler is an interface for custom unmarshaler.
 // Each value of the 'CQL binary protocol' consist of <value_len> and <value_data>.
@@ -732,9 +794,29 @@ func unmarshalDuration(data []byte, value any) error {
 	return nil
 }
 
-func writeCollectionSize(n int, buf *bytes.Buffer) error {
+// checkCollectionSize rejects counts the wire format cannot carry. Callers that
+// presize a buffer from the count must run it first, so an oversized count fails
+// before any allocation.
+func checkCollectionSize(n int) error {
 	if n > math.MaxInt32 {
 		return marshalErrorf("marshal: collection too large")
+	}
+	return nil
+}
+
+// presizeCollection reserves room for n more entries of perEntry wire bytes.
+// Callers run it only after the first element has marshalled, so a value that
+// cannot be encoded fails before a count-sized allocation. The product is
+// computed in int64 so it cannot overflow int on 32-bit builds.
+func presizeCollection(buf *bytes.Buffer, n, perEntry int) {
+	if need := int64(n) * int64(perEntry); need > 0 && need <= int64(math.MaxInt32) {
+		buf.Grow(int(need))
+	}
+}
+
+func writeCollectionSize(n int, buf *bytes.Buffer) error {
+	if err := checkCollectionSize(n); err != nil {
+		return err
 	}
 
 	tmp := [4]byte{byte(n >> 24), byte(n >> 16), byte(n >> 8), byte(n)}
@@ -759,17 +841,27 @@ func marshalList(info CollectionType, value any) ([]byte, error) {
 
 	switch k {
 	case reflect.Slice, reflect.Array:
-		buf := &bytes.Buffer{}
 		n := rv.Len()
+		if err := checkCollectionSize(n); err != nil {
+			return nil, err
+		}
+
+		buf := getMarshalBuf(0)
+		elemSize := fixedElemSize(info.Elem)
 
 		if err := writeCollectionSize(n, buf); err != nil {
+			putMarshalBuf(buf)
 			return nil, err
 		}
 
 		for i := 0; i < n; i++ {
 			item, err := Marshal(info.Elem, rv.Index(i).Interface())
 			if err != nil {
+				putMarshalBuf(buf)
 				return nil, err
+			}
+			if i == 0 && elemSize > 0 {
+				presizeCollection(buf, n, 4+elemSize)
 			}
 			itemLen := len(item)
 			// Set the value to null for supported protocols
@@ -777,11 +869,12 @@ func marshalList(info CollectionType, value any) ([]byte, error) {
 				itemLen = -1
 			}
 			if err := writeCollectionSize(itemLen, buf); err != nil {
+				putMarshalBuf(buf)
 				return nil, err
 			}
 			buf.Write(item)
 		}
-		return buf.Bytes(), nil
+		return finishMarshalBuf(buf), nil
 	case reflect.Map:
 		elem := t.Elem()
 		if elem.Kind() == reflect.Struct && elem.NumField() == 0 {
@@ -955,19 +1048,24 @@ func marshalVector(info VectorType, value any) ([]byte, error) {
 		if n != info.Dimensions {
 			return nil, marshalErrorf("expected vector with %d dimensions, received %d", info.Dimensions, n)
 		}
+		if n == 0 {
+			return nil, nil
+		}
 
 		isLengthType := isVectorVariableLengthType(info.SubType)
-		buf := &bytes.Buffer{}
+		sizeHint := 0
 		if !isLengthType {
-			if elemSize := vectorFixedElemSize(info.SubType); elemSize > 0 {
+			if elemSize := fixedElemSize(info.SubType); elemSize > 0 {
 				if needed := int64(n) * int64(elemSize); needed > 0 && needed <= math.MaxInt32 {
-					buf.Grow(int(needed))
+					sizeHint = int(needed)
 				}
 			}
 		}
+		buf := getMarshalBuf(sizeHint)
 		for i := 0; i < n; i++ {
 			item, err := Marshal(info.SubType, rv.Index(i).Interface())
 			if err != nil {
+				putMarshalBuf(buf)
 				return nil, err
 			}
 			if isLengthType {
@@ -975,7 +1073,7 @@ func marshalVector(info VectorType, value any) ([]byte, error) {
 			}
 			buf.Write(item)
 		}
-		return buf.Bytes(), nil
+		return finishMarshalBuf(buf), nil
 	}
 	return nil, marshalErrorf("can not marshal %T into %s. Accepted types: slice, array.", value, info)
 }
@@ -1171,11 +1269,17 @@ func unmarshalVector(info VectorType, data []byte, value any) error {
 // vector has no fixed size of its own, so without the recursion the caller's bound
 // falls back to one byte per element for the types whose real minimum is largest.
 func vectorElemMinSize(elemType TypeInfo) int {
-	if fixed := vectorFixedElemSize(elemType); fixed > 0 {
-		return fixed
+	// A type that carries a vint length prefix in a vector can be empty on the wire
+	// even when it has a fixed size elsewhere (date, time, counter), so only types
+	// without the prefix have a fixed minimum.
+	variable := isVectorVariableLengthType(elemType)
+	if !variable {
+		if fixed := fixedElemSize(elemType); fixed > 0 {
+			return fixed
+		}
 	}
 	size := int64(0)
-	if isVectorVariableLengthType(elemType) {
+	if variable {
 		size = 1 // the vint length of an empty element
 	}
 	// Dimensions is the peer's number at every level, so saturate rather than wrap.
@@ -1192,13 +1296,26 @@ func vectorElemMinSize(elemType TypeInfo) int {
 	return int(size)
 }
 
-func vectorFixedElemSize(elemType TypeInfo) int {
-	switch elemType.Type() {
-	case TypeBoolean:
-		return 1
-	case TypeInt, TypeFloat:
+// fixedElemSize returns the wire-format byte size for fixed-length CQL types.
+// Returns 0 for variable-length or unknown types.
+// Note: TypeBoolean (1B), TypeTinyInt (1B) and TypeSmallInt (2B) are left out
+// because the pre-sizing benefit for such small types is negligible. That is
+// independent of their wire classification: Boolean is fixed-length in a vector
+// (see isVectorVariableLengthType), while TinyInt and SmallInt are variable-length.
+// collectionElemType is t's type, or TypeCustom, which no fast path handles,
+// when a hand-built collection type leaves it nil; the generic path copes.
+func collectionElemType(t TypeInfo) Type {
+	if t == nil {
+		return TypeCustom
+	}
+	return t.Type()
+}
+
+func fixedElemSize(elemType TypeInfo) int {
+	switch collectionElemType(elemType) {
+	case TypeInt, TypeFloat, TypeDate:
 		return 4
-	case TypeBigInt, TypeDouble, TypeTimestamp:
+	case TypeBigInt, TypeDouble, TypeTimestamp, TypeCounter, TypeTime:
 		return 8
 	case TypeUUID, TypeTimeUUID:
 		return 16
@@ -1304,22 +1421,28 @@ func marshalMap(info CollectionType, value any) ([]byte, error) {
 		return nil, nil
 	}
 
-	buf := &bytes.Buffer{}
 	n := rv.Len()
+	if err := checkCollectionSize(n); err != nil {
+		return nil, err
+	}
+
+	buf := getMarshalBuf(0)
+	keySize := fixedElemSize(info.Key)
+	valSize := fixedElemSize(info.Elem)
+	presized := keySize == 0 || valSize == 0
 
 	if err := writeCollectionSize(n, buf); err != nil {
+		putMarshalBuf(buf)
 		return nil, err
 	}
 
 	var entries [][2]int
-	if n > 1 {
-		entries = make([][2]int, 0, n)
-	}
 	iter := rv.MapRange()
 	for iter.Next() {
 		start := buf.Len()
 		item, err := Marshal(info.Key, iter.Key().Interface())
 		if err != nil {
+			putMarshalBuf(buf)
 			return nil, err
 		}
 		itemLen := len(item)
@@ -1328,12 +1451,14 @@ func marshalMap(info CollectionType, value any) ([]byte, error) {
 			itemLen = -1
 		}
 		if err := writeCollectionSize(itemLen, buf); err != nil {
+			putMarshalBuf(buf)
 			return nil, err
 		}
 		buf.Write(item)
 
 		item, err = Marshal(info.Elem, iter.Value().Interface())
 		if err != nil {
+			putMarshalBuf(buf)
 			return nil, err
 		}
 		itemLen = len(item)
@@ -1342,14 +1467,34 @@ func marshalMap(info CollectionType, value any) ([]byte, error) {
 			itemLen = -1
 		}
 		if err := writeCollectionSize(itemLen, buf); err != nil {
+			putMarshalBuf(buf)
 			return nil, err
 		}
 		buf.Write(item)
+		if !presized {
+			presized = true
+			presizeCollection(buf, n-1, 4+keySize+4+valSize)
+		}
 		if n > 1 {
+			if entries == nil { // sized once an entry has marshalled, like buf
+				entries = make([][2]int, 0, n)
+			}
 			entries = append(entries, [2]int{start, buf.Len()})
 		}
 	}
-	return sortCollectionEntries(buf.Bytes(), entries), nil
+	return finishSortedMarshalBuf(buf, entries), nil
+}
+
+// finishSortedMarshalBuf is finishMarshalBuf for map-backed collections: the
+// entries are returned in sorted order (see sortCollectionEntries).
+func finishSortedMarshalBuf(buf *bytes.Buffer, entries [][2]int) []byte {
+	data := buf.Bytes()
+	out := sortCollectionEntries(data, entries)
+	if &out[0] == &data[0] { // already sorted, still backed by buf
+		return finishMarshalBuf(buf)
+	}
+	putMarshalBuf(buf)
+	return out
 }
 
 // Go maps have no iteration order. Sort complete encoded entries so equivalent
@@ -1371,10 +1516,217 @@ func sortCollectionEntries(data []byte, entries [][2]int) []byte {
 	return out
 }
 
+// readMapSize is readCollectionSize with a map-specific eof message.
+func readMapSize(data []byte) (size, read int, err error) {
+	if len(data) < 4 {
+		return 0, 0, unmarshalErrorf("unmarshal map: unexpected eof")
+	}
+	size = int(int32(data[0])<<24 | int32(data[1])<<16 | int32(data[2])<<8 | int32(data[3]))
+	return size, 4, nil
+}
+
+// Bounds n by len(rest)/8 (two 4-byte length prefixes per entry) to avoid huge allocations.
+func readMapHeader(data []byte) (int, []byte, error) {
+	n, p, err := readMapSize(data)
+	if err != nil {
+		return 0, nil, err
+	}
+	if n < 0 {
+		return 0, nil, unmarshalErrorf("unmarshal map: negative size %d", n)
+	}
+	rest := data[p:]
+	if n > len(rest)/8 {
+		return 0, nil, unmarshalErrorf("unmarshal map: invalid size %d", n)
+	}
+	return n, rest, nil
+}
+
+// readMapEntryData returns a key/value's bytes (nil if null) and bytes consumed.
+func readMapEntryData(data []byte) (entryData []byte, consumed int, err error) {
+	m, read, err := readMapSize(data)
+	if err != nil {
+		return nil, 0, err
+	}
+	if m < 0 {
+		return nil, read, nil
+	}
+	// len(data)-read avoids read+m overflow on 32-bit.
+	if m > len(data)-read {
+		return nil, 0, unmarshalErrorf("unmarshal map: unexpected eof")
+	}
+	return data[read : read+m], read + m, nil
+}
+
+// Ascii is excluded: the generic path validates its bytes.
+func isRawStringType(t Type) bool {
+	return t == TypeVarchar || t == TypeText
+}
+
+// Returns handled=false to fall through to the reflect path.
+func unmarshalMapFast(info CollectionType, data []byte, value any) (bool, error) {
+	if data == nil {
+		return false, nil
+	}
+
+	switch v := value.(type) {
+	case *map[string]string:
+		if !keyElemIs(info, isRawStringType, isRawStringType) {
+			return false, nil
+		}
+		return true, unmarshalMapEntries(data, v, decodeMapString, decodeMapString)
+	case *map[string][]byte:
+		if !keyElemIs(info, isRawStringType, isType(TypeBlob)) {
+			return false, nil
+		}
+		return true, unmarshalMapEntries(data, v, decodeMapString, decodeMapBytes)
+	case *map[string]int64:
+		if !keyElemIs(info, isRawStringType, isInt64Type) {
+			return false, nil
+		}
+		return true, unmarshalMapEntries(data, v, decodeMapString, int64Decoder(info.Elem.Type()))
+	case *map[string]int32:
+		if !keyElemIs(info, isRawStringType, isType(TypeInt)) {
+			return false, nil
+		}
+		return true, unmarshalMapEntries(data, v, decodeMapString, decodeMapInt32)
+	case *map[string]float64:
+		if !keyElemIs(info, isRawStringType, isType(TypeDouble)) {
+			return false, nil
+		}
+		return true, unmarshalMapEntries(data, v, decodeMapString, decodeMapFloat64)
+	case *map[string]bool:
+		if !keyElemIs(info, isRawStringType, isType(TypeBoolean)) {
+			return false, nil
+		}
+		return true, unmarshalMapEntries(data, v, decodeMapString, decodeMapBool)
+	case *map[int64]string:
+		if !keyElemIs(info, isInt64Type, isRawStringType) {
+			return false, nil
+		}
+		return true, unmarshalMapEntries(data, v, int64Decoder(info.Key.Type()), decodeMapString)
+	case *map[int64]int64:
+		if !keyElemIs(info, isInt64Type, isInt64Type) {
+			return false, nil
+		}
+		return true, unmarshalMapEntries(data, v, int64Decoder(info.Key.Type()), int64Decoder(info.Elem.Type()))
+	}
+	return false, nil
+}
+
+// keyElemIs is false when Key or Elem is nil (reflect path handles those).
+func keyElemIs(info CollectionType, key, elem func(Type) bool) bool {
+	return info.Key != nil && info.Elem != nil && key(info.Key.Type()) && elem(info.Elem.Type())
+}
+
+func isType(want Type) func(Type) bool { return func(t Type) bool { return t == want } }
+
+func isInt64Type(t Type) bool { return t == TypeBigInt || t == TypeCounter }
+
+func int64Decoder(t Type) func([]byte) (int64, error) {
+	if t == TypeCounter {
+		return decodeMapCounter
+	}
+	return decodeMapInt64
+}
+
+func decodeMapString(b []byte) (string, error) { return string(b), nil }
+
+func decodeMapBytes(b []byte) ([]byte, error) {
+	// Copy the value bytes since the underlying buffer may be reused.
+	if b == nil {
+		return nil, nil
+	}
+	v := make([]byte, len(b))
+	copy(v, b)
+	return v, nil
+}
+
+func decodeMapInt64(b []byte) (int64, error) {
+	var v int64
+	if err := bigint.DecInt64(b, &v); err != nil {
+		return 0, err
+	}
+	return v, nil
+}
+
+func decodeMapCounter(b []byte) (int64, error) {
+	var v int64
+	if err := counter.DecInt64(b, &v); err != nil {
+		return 0, err
+	}
+	return v, nil
+}
+
+func decodeMapInt32(b []byte) (int32, error) {
+	var v int32
+	if err := cqlint.DecInt32(b, &v); err != nil {
+		return 0, err
+	}
+	return v, nil
+}
+
+func decodeMapFloat64(b []byte) (float64, error) {
+	var v float64
+	if err := double.DecFloat64(b, &v); err != nil {
+		return 0, err
+	}
+	return v, nil
+}
+
+func decodeMapBool(b []byte) (bool, error) {
+	var v bool
+	if err := boolean.DecBool(b, &v); err != nil {
+		return false, err
+	}
+	return v, nil
+}
+
+// unmarshalMapEntries decodes a CQL map's entries into *dest.
+func unmarshalMapEntries[K comparable, V any](data []byte, dest *map[K]V, decodeKey func([]byte) (K, error), decodeVal func([]byte) (V, error)) error {
+	if dest == nil {
+		return unmarshalErrorf("can not unmarshal into nil pointer %T", dest)
+	}
+	n, data, err := readMapHeader(data)
+	if err != nil {
+		return err
+	}
+	m := make(map[K]V, n)
+	for i := 0; i < n; i++ {
+		keyData, c, err := readMapEntryData(data)
+		if err != nil {
+			return err
+		}
+		data = data[c:]
+		k, err := decodeKey(keyData)
+		if err != nil {
+			return wrapUnmarshalError(err, "unmarshal map key")
+		}
+		valData, c, err := readMapEntryData(data)
+		if err != nil {
+			return err
+		}
+		data = data[c:]
+		v, err := decodeVal(valData)
+		if err != nil {
+			return wrapUnmarshalError(err, "unmarshal map value")
+		}
+		m[k] = v
+	}
+	*dest = m
+	return nil
+}
+
 func unmarshalMap(info CollectionType, data []byte, value any) error {
+	if handled, err := unmarshalMapFast(info, data, value); handled {
+		return err
+	}
+
 	rv := reflect.ValueOf(value)
 	if rv.Kind() != reflect.Ptr {
 		return unmarshalErrorf("can not unmarshal into non-pointer %T", value)
+	}
+	if rv.IsNil() {
+		return unmarshalErrorf("can not unmarshal into nil pointer %T", value)
 	}
 	rv = rv.Elem()
 	t := rv.Type()
@@ -1383,6 +1735,9 @@ func unmarshalMap(info CollectionType, data []byte, value any) error {
 	if t.Kind() == reflect.Interface {
 		if t.NumMethod() != 0 {
 			return unmarshalErrorf("can not unmarshal into non-empty interface %T", value)
+		}
+		if info.Key == nil || info.Elem == nil {
+			return unmarshalErrorf("unmarshal map: missing key or element type")
 		}
 		// Create a properly typed map based on the key and element types
 		keyGoType, err := goType(info.Key)
@@ -1403,59 +1758,36 @@ func unmarshalMap(info CollectionType, data []byte, value any) error {
 		rv.Set(reflect.Zero(t))
 		return nil
 	}
-	n, p, err := readCollectionSize(data)
+	n, data, err := readMapHeader(data)
 	if err != nil {
 		return err
 	}
-	if n < 0 {
-		return unmarshalErrorf("negative map size %d", n)
-	}
-	if n > (len(data)-p)/8 {
-		return unmarshalErrorf("unmarshal map: invalid size %d", n)
+	if n > 0 && (info.Key == nil || info.Elem == nil) {
+		return unmarshalErrorf("unmarshal map: missing key or element type")
 	}
 	rv.Set(reflect.MakeMapWithSize(t, n))
 	// If rv was an interface, get the underlying map
 	if rv.Kind() == reflect.Interface {
 		rv = rv.Elem()
 	}
-	data = data[p:]
 	for i := 0; i < n; i++ {
-		m, p, err := readCollectionSize(data)
+		keyData, c, err := readMapEntryData(data)
 		if err != nil {
 			return err
 		}
-		data = data[p:]
+		data = data[c:]
 		key := reflect.New(t.Key())
-		// In case m < 0, the key is null, and unmarshalData should be nil.
-		var unmarshalData []byte
-		if m >= 0 {
-			if len(data) < m {
-				return unmarshalErrorf("unmarshal map: unexpected eof")
-			}
-			unmarshalData = data[:m]
-			data = data[m:]
-		}
-		if err := Unmarshal(info.Key, unmarshalData, key.Interface()); err != nil {
+		if err := Unmarshal(info.Key, keyData, key.Interface()); err != nil {
 			return err
 		}
 
-		m, p, err = readCollectionSize(data)
+		valData, c, err := readMapEntryData(data)
 		if err != nil {
 			return err
 		}
-		data = data[p:]
+		data = data[c:]
 		val := reflect.New(t.Elem())
-
-		// In case m < 0, the value is null, and unmarshalData should be nil.
-		unmarshalData = nil
-		if m >= 0 {
-			if len(data) < m {
-				return unmarshalErrorf("unmarshal map: unexpected eof")
-			}
-			unmarshalData = data[:m]
-			data = data[m:]
-		}
-		if err := Unmarshal(info.Elem, unmarshalData, val.Interface()); err != nil {
+		if err := Unmarshal(info.Elem, valData, val.Interface()); err != nil {
 			return err
 		}
 
