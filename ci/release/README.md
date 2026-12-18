@@ -1,79 +1,75 @@
-# Release controller and native queue handoff
+# Release controller and merged PR handoff
 
-The paired Go module release follows the Python driver's native merge-queue
-model: metadata-only release PR, read-only validation of the exact queue tree,
-verified landing, then automatic publication. See [RELEASING.md](../../RELEASING.md)
-for setup, preparation, checks and recovery.
+The paired Go module release uses the existing full **Release PR validation**.
+After the metadata-only PR merges, a trusted publisher verifies that validation
+and the exact landed tree, creates a signed release commit, then publishes both
+module tags and Releases. See [RELEASING.md](../../RELEASING.md).
 
 ```text
-release/VERSION PR -- full release checks --> required review
-                                                |
-                                                v
-native merge_group -- full release checks --> Release queue validation
-                                                |
-                         retained source + identities, no signing credentials
-                                                |
-                                                v
-trusted workflow_run -- verify producer --> wait for exact landed tree
-                                                |
-                                                v
-                                    publish LZ4 --> publish root --> publish docs
+release/VERSION PR -- full release checks --> required review --> merge
+                                                                    |
+trusted closed-PR event -- verify existing validation and landed tree |
+                              |
+                              v
+                  publisher-signed commit, identical tree
+                              |
+                              v
+                  publish LZ4 --> publish root --> publish docs
 ```
 
-`version` records the last prepared release version. `native_queue.py prepare`
-updates only that file and the two installation examples. PR and queue validation
-reject any diff that differs from this generated change. A single release commit
-prevents inherited workflow edits from becoming the tag target.
+`native_queue.py prepare` updates only `version` and the two installation
+examples. `pr` rejects any other change and requires the exact tested merge tree
+to equal the prepared head tree. Optional native merge-queue validation remains
+available through `queue` and `retain`; publication does not depend on a queue.
 
-`native_queue.py` uses only the Python standard library, Git and `gh`:
+`merged_pr.py` uses the Python standard library, Git and `gh`:
 
-- `pr` validates the upstream release PR, version and exact PR merge tree.
-- `queue` validates the native single-entry queue identity and successful source
-  PR check. It exports the actual queue SHA/tree and a Git bundle.
-- `retain` marks the exact run/attempt result validated after all queue gates pass.
-- `handoff` verifies the successful upstream producer, inventory and retained
-  source, then waits for the rebased landed commit with that tested tree.
-- `publish-input` rechecks the same producer and landed source on each retry.
+- `handoff` verifies a merged, single-commit upstream release PR, its unchanged
+  head and successful `Release PR` workflow and validation job. It verifies the
+  landed commit on master's first-parent history and requires its tree to match
+  the validated PR head. It records the exact run, attempt and source identity.
+- `publish-input` repeats those checks against the same retained identity before
+  each publication attempt. A rerun or changed source requires a new handoff.
 
-Publisher jobs run these helpers from the trusted default-branch workflow SHA.
-Candidate Git objects are read and verified, never used as publisher helper code.
-Only the final publication step receives the private signing key. No native queue
-or PR ref can enter the release environment.
+Publication starts from the trusted `pull_request_target: closed` event. Manual
+recovery selects a merged PR number and performs the same checks, including for
+PRs merged before this workflow was deployed. Only the final publication step
+receives the signing key. Candidate helpers never run with signing credentials.
 
-The existing Go controller retains its signing trust anchor and per-module
-remote-state machine:
+The Go controller retains the existing per-module remote-state machine and adds
+one shared signed commit:
 
-- `preflight` resolves a full SHA reachable from master and checks source modules,
-  README version, blockers and remote tag/Release state. It is used after landing
-  and by the read-only historical validation workflow.
-- `validate-source` checks an exact checked-out PR/queue candidate, including tidy
-  module metadata, README version, blockers and remote state, without requiring
-  that unlanded SHA to be reachable from master.
+- `preflight` resolves a source SHA reachable from master and checks modules,
+  README version, blockers and remote state without signing credentials.
+- `validate-source` checks the exact PR/queue candidate before landing.
 - `gate` repeats blocker, key and remote-state checks after the release matrix.
-- `publish` rechecks blockers, signs tags and publishes LZ4 before root. Existing
-  matching signed tags and Releases are verified and reused on retries.
+- `publish` creates a commit signed with the embedded publisher trust anchor.
+  Its sole parent is the landed source, its tree is identical, and both author
+  and committer use the signing key's identity. Both signed annotated tags point
+  to that commit. The commit is published through the tags; no branch is pushed.
 
-`release-signing-key.asc` and `release-signing-key.fingerprint` are embedded into
-the trusted publisher binary. Each tag must be annotated, signed by that key,
-verified by GitHub and target the exact landed commit. Conflicting public state
-fails; published tags are never moved or replaced.
+Retries recover the same signed commit from either existing module tag, checking
+its trusted signature, identity, message, parent and tree. Conflicting tags or
+unsigned commits fail. Each tag must be annotated, signed by the embedded key,
+verified by GitHub and target that same signed commit. GitHub must also report
+the commit as verified with the trusted publisher name and email before a
+Release is created. Matching tags and Releases are reused; existing tags never move.
 
-Unlike Python distributions, Go modules are published by their tags and have no
-wheel/package upload stage. Retaining the tested source and checking both signed
-module tags preserves the existing Go proxy and checksum-database immutability
-contract. Docs deployment follows verified publication and uses a separate
-non-cancelling Pages queue.
+The trusted certificate and fingerprint are embedded into the publisher binary.
+Go proxies and checksum databases cache module tags, so publication preserves
+those immutable references. Docs deployment follows verified publication and
+uses a separate non-cancelling Pages queue.
 
 Local checks:
 
 ```sh
-python3 -m unittest discover -s ci/release -p 'test_*.py'
+python3 -B -m unittest discover -s ci/release -p 'test_*.py'
 go test -race ./ci/release ./ci/docs
 make check
 ```
 
-Tests use disposable Git repositories and mocked GitHub APIs. They cover metadata
-scope, producer and artifact identity, failed/missing PR checks, changed heads,
-rebase landing, later master commits, removed entries, mismatched trees and
-publication retries. Hosted CI runs the complete architecture and server matrices.
-The settings audit is read-only; deploy workflows before requiring its queue gate.
+Tests use disposable Git repositories, temporary signing keys and mocked GitHub
+APIs. They cover merged PR identity, successful validation, exact source trees,
+manual recovery, failed/missing checks, changed attempts, commit signing, shared
+module targets and partial-publication recovery. Hosted PR CI runs the driver
+checks separately.

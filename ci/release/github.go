@@ -141,6 +141,26 @@ func (g *githubAPI) latestRelease(ctx context.Context) (releaseInfo, bool, error
 	exists, err := g.get(ctx, "/repos/"+g.repo+"/releases/latest", &result)
 	return result, exists, err
 }
+
+func (g *githubAPI) verifyPublishedCommit(ctx context.Context, target string, key *trustedKey) error {
+	var result struct {
+		SHA    string
+		Commit struct {
+			Author, Committer struct{ Name, Email string }
+			Verification      struct{ Verified bool }
+		}
+	}
+	exists, err := g.get(ctx, "/repos/"+g.repo+"/commits/"+target, &result)
+	if err != nil {
+		return err
+	}
+	if !exists || result.SHA != target || !result.Commit.Verification.Verified ||
+		result.Commit.Author.Name != key.name || result.Commit.Author.Email != key.email ||
+		result.Commit.Committer.Name != key.name || result.Commit.Committer.Email != key.email {
+		return fmt.Errorf("GitHub must report release commit %s as verified with publisher identity %s <%s>", target, key.name, key.email)
+	}
+	return nil
+}
 func escapePath(value string) string { return strings.ReplaceAll(url.PathEscape(value), "%2F", "/") }
 
 type tagVerifier interface{ verifyRemoteTag(string) error }

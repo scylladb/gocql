@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 )
@@ -135,8 +134,12 @@ func validateSource(ctx context.Context, runner commandRunner, env environment, 
 		return err
 	}
 	defer key.close()
+	releaseTarget, err := existingReleaseTarget(ctx, repo, key, api, resolved, candidates)
+	if err != nil {
+		return err
+	}
 	for _, c := range candidates {
-		action, err := inspectReleaseState(ctx, api, gitTagVerifier{repo: repo, key: key}, c, resolved)
+		action, err := inspectReleaseState(ctx, api, gitTagVerifier{repo: repo, key: key}, c, releaseTarget)
 		if err != nil {
 			return err
 		}
@@ -198,9 +201,13 @@ func gate(ctx context.Context, runner commandRunner, env environment, candidates
 		return err
 	}
 	defer key.close()
+	target, err := existingReleaseTarget(ctx, gitRepository{runner: runner}, key, api, strings.ToLower(env.target), candidates)
+	if err != nil {
+		return err
+	}
 	var actions []string
 	for _, c := range candidates {
-		action, err := inspectReleaseState(ctx, api, gitTagVerifier{repo: gitRepository{runner: runner}, key: key}, c, strings.ToLower(env.target))
+		action, err := inspectReleaseState(ctx, api, gitTagVerifier{repo: gitRepository{runner: runner}, key: key}, c, target)
 		if err != nil {
 			return err
 		}
@@ -213,18 +220,20 @@ func gate(ctx context.Context, runner commandRunner, env environment, candidates
 	return nil
 }
 
-func publish(ctx context.Context, runner commandRunner, env environment, candidates []candidate) error {
-	for _, c := range candidates {
-		if err := publishCandidate(ctx, runner, env, c); err != nil {
-			return fmt.Errorf("publish %s: %w", c.tag, err)
-		}
-	}
-	return nil
+type releasePublisher struct {
+	api, blockerAPI *githubAPI
+	key             *trustedKey
+	env             environment
+	repo            gitRepository
 }
 
-func publishCandidate(ctx context.Context, runner commandRunner, env environment, c candidate) error {
-	if env.blockerToken == "" {
-		return fmt.Errorf("RELEASE_QUERY_TOKEN is required for final blocker check")
+func publish(ctx context.Context, runner commandRunner, env environment, candidates []candidate) error {
+	if env.repository != "scylladb/gocql" {
+		return fmt.Errorf("publication requires the upstream repository")
+	}
+	api, err := newGitHubAPI(env.apiURL, env.repository, env.apiToken)
+	if err != nil {
+		return err
 	}
 	queryAPI, err := newGitHubAPI(env.apiURL, env.repository, env.blockerToken)
 	if err != nil {
@@ -233,7 +242,8 @@ func publishCandidate(ctx context.Context, runner commandRunner, env environment
 	if err := checkBlockers(ctx, queryAPI); err != nil {
 		return err
 	}
-	api, err := newGitHubAPI(env.apiURL, env.repository, env.apiToken)
+	repo := gitRepository{runner: runner}
+	source, err := resolveTarget(ctx, repo, env.target)
 	if err != nil {
 		return err
 	}
@@ -242,42 +252,53 @@ func publishCandidate(ctx context.Context, runner commandRunner, env environment
 		return err
 	}
 	defer key.close()
-	repo := gitRepository{runner: runner}
+	target, err := existingReleaseTarget(ctx, repo, key, api, source, candidates)
+	if err != nil {
+		return err
+	}
+	for _, c := range candidates {
+		if _, err := inspectReleaseState(ctx, api, gitTagVerifier{repo: repo, key: key}, c, target); err != nil {
+			return err
+		}
+	}
+	if target == source {
+		target, err = createReleaseCommit(ctx, repo, key, source, env.version)
+		if err != nil {
+			return err
+		}
+	}
+	env.target = target
+	publisher := releasePublisher{api: api, blockerAPI: queryAPI, key: key, repo: repo, env: env}
+	if err := appendOutputs(env.output, map[string]string{"signed_commit": target, "validated_source": source}); err != nil {
+		return err
+	}
+	for _, c := range candidates {
+		if err := publisher.publishCandidate(ctx, c); err != nil {
+			return fmt.Errorf("publish %s: %w", c.tag, err)
+		}
+	}
+	return nil
+}
+
+func (p releasePublisher) publishCandidate(ctx context.Context, c candidate) error {
+	if err := checkBlockers(ctx, p.blockerAPI); err != nil {
+		return err
+	}
+	api, key, repo, env := p.api, p.key, p.repo, p.env
 	verifier := gitTagVerifier{repo: repo, key: key}
 	action, err := inspectReleaseState(ctx, api, verifier, c, strings.ToLower(env.target))
 	if err != nil {
 		return err
 	}
 	if action == actionComplete {
+		if err := api.verifyPublishedCommit(ctx, env.target, key); err != nil {
+			return err
+		}
 		fmt.Printf("%s and its GitHub Release already exist and are valid\n", c.tag)
 		return nil
 	}
 	if action == actionCreateBoth {
-		if err := key.importPrivate(ctx, []byte(os.Getenv("GPG_PRIVATE_KEY"))); err != nil {
-			return err
-		}
-		passphrase := os.Getenv("GPG_PASSPHRASE")
-		secretDir, err := os.MkdirTemp("", "gocql-release-sign-")
-		if err != nil {
-			return err
-		}
-		defer os.RemoveAll(secretDir)
-		if err := os.Chmod(secretDir, 0o700); err != nil {
-			return err
-		}
-		passphraseFile := filepath.Join(secretDir, "passphrase")
-		if err := os.WriteFile(passphraseFile, []byte(passphrase), 0o600); err != nil {
-			return err
-		}
-		wrapper, err := writeGPGWrapper(secretDir)
-		if err != nil {
-			return err
-		}
-		signingEnv := []string{"GNUPGHOME=" + key.home, "GPG_PASSPHRASE_FILE=" + passphraseFile}
-		_, err = runner.run(ctx, command{name: "git", env: signingEnv, args: []string{
-			"-c", "user.name=" + key.name, "-c", "user.email=" + key.email, "-c", "user.signingkey=" + key.fingerprint,
-			"-c", "gpg.program=" + wrapper, "tag", "--sign", "--annotate", c.tag, env.target, "--message", c.title,
-		}})
+		_, err = key.signGit(ctx, "tag", "--sign", "--annotate", c.tag, env.target, "--message", c.title)
 		if err != nil {
 			return fmt.Errorf("create signed tag: %w", err)
 		}
@@ -288,7 +309,10 @@ func publishCandidate(ctx context.Context, runner commandRunner, env environment
 			return fmt.Errorf("push tag: %w", err)
 		}
 	}
-	previous, err := previousTag(ctx, repo, c, env.target)
+	if err := api.verifyPublishedCommit(ctx, env.target, key); err != nil {
+		return err
+	}
+	previous, err := previousTag(ctx, repo, key, c, env.target)
 	if err != nil {
 		return err
 	}
@@ -301,7 +325,7 @@ func publishCandidate(ctx context.Context, runner commandRunner, env environment
 	} else {
 		args = append(args, "--latest=false")
 	}
-	if _, err := runner.run(ctx, command{name: "gh", args: args}); err != nil {
+	if _, err := repo.runner.run(ctx, command{name: "gh", args: args}); err != nil {
 		return fmt.Errorf("create GitHub Release: %w", err)
 	}
 	var finalAction releaseAction

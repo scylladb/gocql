@@ -63,7 +63,10 @@ func (g gitRepository) resolve(ctx context.Context, sha string) (string, error) 
 	return strings.TrimSpace(output), err
 }
 func (g gitRepository) isAncestor(ctx context.Context, sha string) (bool, error) {
-	_, err := g.git(ctx, "merge-base", "--is-ancestor", sha, "refs/remotes/origin/master")
+	return g.isAncestorOf(ctx, sha, "refs/remotes/origin/master")
+}
+func (g gitRepository) isAncestorOf(ctx context.Context, ancestor, descendant string) (bool, error) {
+	_, err := g.git(ctx, "merge-base", "--is-ancestor", ancestor, descendant)
 	if err == nil {
 		return true, nil
 	}
@@ -254,12 +257,12 @@ func (k *trustedKey) importPrivate(ctx context.Context, private []byte) error {
 	return nil
 }
 
-func previousTag(ctx context.Context, repo gitRepository, c candidate, target string) (string, error) {
+func previousTag(ctx context.Context, repo gitRepository, key *trustedKey, c candidate, target string) (string, error) {
 	pattern := "v*"
 	if c.module == "lz4" {
 		pattern = "lz4/v*"
 	}
-	output, err := repo.git(ctx, "tag", "--list", pattern, "--merged", target)
+	output, err := repo.git(ctx, "tag", "--list", pattern)
 	if err != nil {
 		return "", err
 	}
@@ -279,11 +282,41 @@ func previousTag(ctx context.Context, repo gitRepository, c candidate, target st
 		}
 		candidates = append(candidates, versionTag{name: tag, version: parsed})
 	}
-	if len(candidates) == 0 {
-		return "", fmt.Errorf("no preceding %s release tag is reachable from %s", c.module, target)
-	}
 	sort.Slice(candidates, func(i, j int) bool { return compareVersions(candidates[i].version, candidates[j].version) > 0 })
-	return candidates[0].name, nil
+	for _, previous := range candidates {
+		commit, err := repo.resolve(ctx, "refs/tags/"+previous.name)
+		if err != nil {
+			return "", err
+		}
+		ancestor, err := repo.isAncestorOf(ctx, commit, target)
+		if err != nil {
+			return "", err
+		}
+		if ancestor {
+			return previous.name, nil
+		}
+		// Publisher commits live only under the tags. Their validated source,
+		// rather than the signed commit itself, must precede this release.
+		parents, err := repo.git(ctx, "show", "-s", "--format=%P", commit)
+		if err != nil {
+			return "", err
+		}
+		sources := strings.Fields(parents)
+		if len(sources) != 1 {
+			continue
+		}
+		ancestor, err = repo.isAncestorOf(ctx, sources[0], target)
+		if err != nil {
+			return "", err
+		}
+		version := strings.TrimPrefix(strings.TrimPrefix(previous.name, "lz4/"), "v")
+		if ancestor &&
+			(gitTagVerifier{repo: repo, key: key}).verifyLocalTag(ctx, previous.name) == nil &&
+			verifyReleaseCommit(ctx, repo, key, sources[0], commit, version) == nil {
+			return previous.name, nil
+		}
+	}
+	return "", fmt.Errorf("no preceding %s release tag matches the source history of %s", c.module, target)
 }
 func writeGPGWrapper(directory string) (string, error) {
 	path := filepath.Join(directory, "gpg-wrapper")

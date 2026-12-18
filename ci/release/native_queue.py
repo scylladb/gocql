@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Bind metadata-only release PRs, native queue validation and landed publication.
+"""Prepare metadata-only release PRs and validate optional native queue entries.
 
 PR checks use protected base helpers; publication uses default-branch helpers.
-Queue validation has read-only credentials. Publication never runs candidate code.
+Queue validation has read-only credentials. Publication uses merged_pr.py.
 """
 
 import argparse
@@ -12,13 +12,11 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
-import time
 
 
 REPOSITORY = "scylladb/gocql"
 VERSION_FILE = "ci/release/version"
 METADATA = (VERSION_FILE, "README.md", "docs/source/quick-start.md")
-QUEUE_WORKFLOW = ".github/workflows/release-queue.yml"
 SHA = re.compile(r"[0-9a-f]{40}")
 
 
@@ -181,7 +179,8 @@ def validate_pr():
     fetch(candidate)
     require(
         git("merge-tree", "--write-tree", base, head)
-        == git("rev-parse", candidate + "^{tree}"),
+        == git("rev-parse", candidate + "^{tree}")
+        == git("rev-parse", head + "^{tree}"),
         "PR merge candidate differs from its prepared head.",
     )
     git("checkout", "--detach", candidate)
@@ -290,175 +289,12 @@ def retain(source, destination):
         shutil.copyfile(source / "source.bundle", destination / "source.bundle")
 
 
-def producer():
-    webhook = event("workflow_run")["workflow_run"]
-    run_id = webhook["id"]
-    require(type(run_id) is int and run_id > 0, "Invalid producer run.")
-    workflow = api(f"repos/{repository()}/actions/runs/{run_id}")
-    require(
-        workflow["event"] == "merge_group"
-        and workflow["path"] == QUEUE_WORKFLOW
-        and workflow["status"] == "completed"
-        and workflow["conclusion"] == "success"
-        and workflow["head_sha"] == webhook["head_sha"]
-        and workflow["repository"]["full_name"] == repository()
-        and workflow["head_repository"]["full_name"] == repository(),
-        "Producer is not a successful upstream native queue run.",
-    )
-    return workflow
-
-
-def verify_source(source, workflow):
-    info = json.loads((source / "candidate.json").read_text())
-    require(
-        info["schema"] == 1
-        and info["repository"] == repository()
-        and info["validated"] is True
-        and type(info["release"]) is bool
-        and info["producer_run"] == workflow["id"]
-        and info["producer_attempt"] == workflow["run_attempt"]
-        and info["candidate"] == workflow["head_sha"]
-        and info["head_ref"] == "refs/heads/" + workflow["head_branch"],
-        "Artifact differs from its queue producer.",
-    )
-    if not info["release"]:
-        return info
-    sha(info["base"])
-    sha(info["candidate"])
-    sha(info["tree"])
-    sha(info["pr_head"])
-    require(type(info["pr"]) is int and info["pr"] > 0, "Invalid release PR.")
-    require(
-        re.fullmatch(
-            r"refs/heads/gh-readonly-queue/master/pr-"
-            + str(info["pr"])
-            + r"(?:-[0-9a-f]+)?",
-            info["head_ref"],
-        ),
-        "Artifact names a different queue PR.",
-    )
-    git("bundle", "verify", str(source.resolve() / "source.bundle"))
-    git(
-        "fetch",
-        str(source.resolve() / "source.bundle"),
-        "+refs/release/candidate:refs/release/verified",
-    )
-    require(
-        git("rev-parse", "refs/release/verified") == info["candidate"]
-        and git("rev-parse", info["candidate"] + "^{tree}") == info["tree"],
-        "Retained bundle differs from the tested queue tree.",
-    )
-    git("merge-base", "--is-ancestor", info["base"], info["candidate"])
-    require(
-        validate_diff(info["base"], info["candidate"]) == info["version"],
-        "Retained version metadata changed.",
-    )
-    require(
-        git("merge-tree", "--write-tree", info["base"], info["pr_head"])
-        == info["tree"],
-        "Retained tree differs from the release PR.",
-    )
-    return info
-
-
-def download(destination):
-    workflow = producer()
-    artifacts = api(
-        f"repos/{repository()}/actions/runs/{workflow['id']}/artifacts?per_page=100"
-    )
-    require(
-        artifacts["total_count"] <= 100, "Producer artifact inventory is truncated."
-    )
-    matches = [
-        item for item in artifacts["artifacts"] if item["name"] == "release-validated"
-    ]
-    require(
-        len(matches) == 1 and not matches[0]["expired"],
-        "Validated queue artifact is missing, ambiguous or expired.",
-    )
-    run(
-        "gh",
-        "run",
-        "download",
-        str(workflow["id"]),
-        "--repo",
-        repository(),
-        "--name",
-        "release-validated",
-        "--dir",
-        str(destination),
-    )
-    return verify_source(destination, workflow)
-
-
-def landed_commit(info):
-    pr = api(f"repos/{repository()}/pulls/{info['pr']}")
-    require(
-        pr["base"]["ref"] == "master"
-        and pr["head"]["sha"] == info["pr_head"]
-        and pr["head"]["repo"]["full_name"] == repository()
-        and pr["head"]["ref"] == "release/" + info["version"],
-        "Release PR identity changed before landing.",
-    )
-    if not pr["merged"]:
-        require(pr["state"] == "open", "Release PR was closed without merging.")
-        return None
-    landed = sha(pr["merge_commit_sha"])
-    git("fetch", "--no-tags", "origin", "+refs/heads/master:refs/remotes/origin/master")
-    history = git(
-        "rev-list", "--first-parent", f"{info['base']}..refs/remotes/origin/master"
-    ).splitlines()
-    git("merge-base", "--is-ancestor", info["base"], "refs/remotes/origin/master")
-    if landed not in history:
-        return None
-    require(
-        git("rev-parse", landed + "^{tree}") == info["tree"],
-        "Landed release tree differs from the validated queue tree.",
-    )
-    parents = git("show", "-s", "--format=%P", landed).split()
-    require(len(parents) == 1, "Release must land as a single rebased metadata commit.")
-    require(
-        validate_diff(parents[0], landed) == info["version"],
-        "Landed commit changes more than prepared metadata.",
-    )
-    return landed
-
-
-def handoff(destination):
-    info = download(destination)
-    if not info["release"]:
-        output(release=False)
-        return
-    deadline = time.monotonic() + 25 * 60
-    while time.monotonic() < deadline:
-        landed = landed_commit(info)
-        if landed:
-            info["landed"] = landed
-            (destination / "candidate.json").write_text(
-                json.dumps(info, sort_keys=True) + "\n"
-            )
-            output(release=True, target=landed, version=info["version"])
-            return
-        time.sleep(15)
-    raise ValueError(
-        "Validated queue tree has not landed; retry this original publication run after landing."
-    )
-
-
-def publish_input(source):
-    info = verify_source(source, producer())
-    require(
-        info["release"] and landed_commit(info) == info["landed"],
-        "Publication requires the exact landed queue tree.",
-    )
-    output(version=info["version"], target=info["landed"])
-
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "command",
-        choices=["prepare", "pr", "queue", "retain", "handoff", "publish-input"],
+        choices=["prepare", "pr", "queue", "retain"],
     )
     parser.add_argument("--version")
     parser.add_argument("--input", type=Path)
@@ -472,10 +308,6 @@ def main():
         inspect_queue(args.output)
     elif args.command == "retain":
         retain(args.input, args.output)
-    elif args.command == "handoff":
-        handoff(args.output)
-    elif args.command == "publish-input":
-        publish_input(args.input)
 
 
 if __name__ == "__main__":
