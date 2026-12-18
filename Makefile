@@ -131,7 +131,8 @@ export SCYLLA_ARCH
 export JAVA11_HOME=${JAVA_HOME_11_X64}
 export JAVA17_HOME=${JAVA_HOME_17_X64}
 export JAVA_HOME=${JAVA_HOME_11_X64}
-export PATH := $(MAKEFILE_PATH)/bin:~/.sdkman/bin:$(PATH)
+# CCM requires java on PATH to match JAVA_HOME when it restarts a node.
+export PATH := $(MAKEFILE_PATH)/bin:~/.sdkman/bin:$(if $(JAVA_HOME),$(JAVA_HOME)/bin:)$(PATH)
 
 print-config:
 	echo ${CASSANDRA_CONFIG}
