@@ -32,6 +32,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"slices"
 	"strconv"
 	"sync/atomic"
 	"time"
@@ -829,6 +830,10 @@ func learnPortFromHosts(hosts []string) (int, error) {
 	return port, nil
 }
 
+// pqcCurvePreferences lists the hybrid post-quantum (ML-KEM) key exchanges
+// offered when SslOptions.PQCEnforced is set. Go ignores their order.
+var pqcCurvePreferences = []tls.CurveID{tls.X25519MLKEM768, tls.SecP256r1MLKEM768, tls.SecP384r1MLKEM1024}
+
 func setupTLSConfig(sslOpts *SslOptions, logger StdLogger) (*tls.Config, error) {
 	//  Config.InsecureSkipVerify | EnableHostVerification | Result
 	//  Config is nil             | true                   | verify host
@@ -851,6 +856,21 @@ func setupTLSConfig(sslOpts *SslOptions, logger StdLogger) (*tls.Config, error) 
 
 	if tlsConfig.InsecureSkipVerify && sslOpts.EnableHostVerification {
 		tlsConfig.InsecureSkipVerify = false
+	}
+
+	if sslOpts.PQCEnforced {
+		if tlsConfig.MaxVersion != 0 && tlsConfig.MaxVersion < tls.VersionTLS13 {
+			return nil, errors.New("gocql: SslOptions.PQCEnforced requires TLS 1.3, but Config.MaxVersion is lower")
+		}
+		tlsConfig.MinVersion = tls.VersionTLS13
+		// Keep a narrower ML-KEM choice the user already made, such as CNSA's SecP384r1MLKEM1024 only.
+		curves := slices.DeleteFunc(slices.Clone(tlsConfig.CurvePreferences), func(id tls.CurveID) bool {
+			return !slices.Contains(pqcCurvePreferences, id)
+		})
+		if len(curves) == 0 {
+			curves = slices.Clone(pqcCurvePreferences)
+		}
+		tlsConfig.CurvePreferences = curves
 	}
 
 	// ca cert is optional
