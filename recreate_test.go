@@ -31,7 +31,8 @@ func cassandraOverride(base, override string) string {
 }
 
 func TestRecreateSchema(t *testing.T) {
-	t.Parallel()
+	// Keep this test sequential: its materialized-view fixtures need cluster-wide
+	// schema agreement, which concurrent DDL from other tests can prevent.
 
 	session := createSessionFromClusterTabletsDisabled(createCluster(), t)
 	defer session.Close()
