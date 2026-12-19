@@ -1,0 +1,33 @@
+name: PR event
+
+"on":
+  pull_request:
+    types: [opened, edited, ready_for_review, review_requested, labeled, unlabeled, closed]
+
+permissions: {}
+
+jobs:
+  record:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Record event fields
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          ACTION: ${{ github.event.action }}
+          LABEL: ${{ github.event.label.name }}
+          REVIEWER: ${{ github.event.requested_reviewer.login }}
+        run: |
+          mkdir pr-event
+          printf '%s\n' "$PR_NUMBER" > pr-event/number
+          printf '%s\n' "$ACTION" > pr-event/action
+          printf '%s\n' "$LABEL" > pr-event/label
+          printf '%s\n' "$REVIEWER" > pr-event/requested_reviewer
+
+      - name: Upload event
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pr-event
+          path: pr-event/
+          if-no-files-found: error
+          retention-days: 7
