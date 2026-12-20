@@ -77,10 +77,12 @@ func (p *defaultConnPicker) Remove(conn *Conn) {
 
 func (p *defaultConnPicker) Close() {
 	p.mu.Lock()
-	defer p.mu.Unlock()
-
 	conns := p.conns
 	p.conns = nil
+	p.mu.Unlock()
+
+	// Close connections outside of the lock: a failed transport close calls
+	// HandleError, which takes pool.mu, while pool.mu holders call Size.
 	for _, conn := range conns {
 		if conn != nil {
 			conn.Close()
