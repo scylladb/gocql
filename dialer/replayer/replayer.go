@@ -456,8 +456,8 @@ func (c *ConnectionReplayer) SetWriteDeadline(t time.Time) error {
 	return nil
 }
 
-func loadFramesFromFile(filename string) (map[int]dialer.Record, error) {
-	records := make(map[int]dialer.Record)
+func loadFramesFromFile(filename string) (map[int][]dialer.Record, error) {
+	records := make(map[int][]dialer.Record)
 
 	file, err := os.Open(filename)
 	if err != nil {
@@ -486,7 +486,7 @@ func loadFramesFromFile(filename string) (map[int]dialer.Record, error) {
 				// only sign that a record went missing from the pairing below.
 				fmt.Fprintf(os.Stderr, "Error decoding JSON in %s: %s\n", filename, err)
 			} else {
-				records[record.StreamID] = record
+				records[record.StreamID] = append(records[record.StreamID], record)
 			}
 		}
 		if readErr != nil {
@@ -536,12 +536,8 @@ func loadResponseFramesFromFiles(read_file, write_file string) ([]*FrameRecorded
 	}
 	slices.Sort(paired)
 
-	// The protocol version comes from the records that will actually be replayed, and
-	// only from them. The recorder appends every connection to one file (see
-	// NewConnectionRecorder), so a record the last session did not overwrite is a
-	// leftover from an earlier one -- and a leftover that negotiated a different
-	// version, a downgrade probe say, would otherwise refuse a recording that replays
-	// perfectly well.
+	// Only check the protocol of paired records. A recording can end before
+	// every pending request gets a response.
 	//
 	// Nothing pairing at all is the exception: there the whole Writes file is used
 	// instead, because a version check that disarms itself exactly when the recording
@@ -571,27 +567,30 @@ func loadResponseFramesFromFiles(read_file, write_file string) ([]*FrameRecorded
 		return seen, nil
 	}
 	for _, streamID := range source {
-		record := write_records[streamID]
-		seen := record.Proto
-		if seen == 0 {
-			seen = dialer.FrameProtoVersion(record.Data)
+		// A stream ID may be reused after its response arrives. Other streams
+		// can finish out of order, so pair occurrences within each stream.
+		requests := write_records[streamID]
+		responses := read_records[streamID]
+		if len(paired) != 0 {
+			requests = requests[:min(len(requests), len(responses))]
 		}
-		// 0 at this point is a record whose data did not survive the file, which says
-		// nothing about the version rather than disagreeing with it.
-		if seen == 0 {
-			continue
+		for i, request := range requests {
+			seen := request.Proto
+			if seen == 0 {
+				seen = dialer.FrameProtoVersion(request.Data)
+			}
+			if seen != 0 {
+				if proto, err = agree(proto, seen); err != nil {
+					return nil, 0, err
+				}
+			}
+			if len(paired) != 0 {
+				frames = append(frames, &FrameRecorded{
+					Response: responses[i].Data,
+					Hash:     dialer.GetFrameHash(request.Data, request.UseMetadataID),
+				})
+			}
 		}
-		if proto, err = agree(proto, seen); err != nil {
-			return nil, 0, err
-		}
-	}
-
-	for _, streamID := range paired {
-		request := write_records[streamID]
-		frames = append(frames, &FrameRecorded{
-			Response: read_records[streamID].Data,
-			Hash:     dialer.GetFrameHash(request.Data, request.UseMetadataID),
-		})
 	}
 	return frames, proto, nil
 }
