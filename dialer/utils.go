@@ -51,6 +51,10 @@ func FrameIsProtoV5OrNewer(b []byte) bool {
 }
 
 type Record struct {
+	// Connections to the same host can append to the same files and use
+	// the same stream IDs. Older recordings have no connection stamp.
+	ConnectionID string `json:"connection_id,omitempty"`
+
 	Data     []byte `json:"data"`
 	StreamID int    `json:"stream_id"`
 	// UseMetadataID reports whether the SCYLLA_USE_METADATA_ID extension was
