@@ -290,13 +290,13 @@ func TestLoadFramesFromFileLargeRecord(t *testing.T) {
 	if len(records) != 2 {
 		t.Fatalf("loaded %d records, want 2", len(records))
 	}
-	if !bytes.Equal(records[1].Data, big.Data) {
-		t.Errorf("record 1 holds %d bytes, want the %d recorded", len(records[1].Data), len(big.Data))
+	if !bytes.Equal(records[1][0].Data, big.Data) {
+		t.Errorf("record 1 holds %d bytes, want the %d recorded", len(records[1][0].Data), len(big.Data))
 	}
 	// The record that follows a large one must still be read, so a big frame cannot
 	// silently truncate a recording.
-	if !bytes.Equal(records[2].Data, small.Data) || !records[2].UseMetadataID {
-		t.Errorf("record 2 = %+v, want %+v", records[2], small)
+	if !bytes.Equal(records[2][0].Data, small.Data) || !records[2][0].UseMetadataID {
+		t.Errorf("record 2 = %+v, want %+v", records[2][0], small)
 	}
 }
 
@@ -330,11 +330,11 @@ func TestLoadFramesFromFileSkipsDamagedRecord(t *testing.T) {
 	if len(records) != 2 {
 		t.Fatalf("loaded %d records, want 2 (the damaged one skipped)", len(records))
 	}
-	if !bytes.Equal(records[1].Data, first.Data) {
-		t.Errorf("record 1 = %+v, want %+v", records[1], first)
+	if !bytes.Equal(records[1][0].Data, first.Data) {
+		t.Errorf("record 1 = %+v, want %+v", records[1][0], first)
 	}
-	if !bytes.Equal(records[3].Data, last.Data) {
-		t.Errorf("record 3 = %+v, want %+v, so a record without a trailing newline is still read", records[3], last)
+	if !bytes.Equal(records[3][0].Data, last.Data) {
+		t.Errorf("record 3 = %+v, want %+v, so a record without a trailing newline is still read", records[3][0], last)
 	}
 }
 
@@ -935,6 +935,37 @@ func TestConnectionReplayerCloseRacesPipelinedReplay(t *testing.T) {
 			}
 		case <-time.After(5 * time.Second):
 			t.Fatalf("iteration %d: Read did not return within 5s of Close", iter)
+		}
+	}
+}
+
+func TestLoadFramesReusedStreamID(t *testing.T) {
+	first := dialer.Record{StreamID: 7, Data: requestFrame(0x05, 7)}
+	other := dialer.Record{StreamID: 3, Data: requestFrame(0x0B, 3)}
+	second := dialer.Record{StreamID: 7, Data: requestFrame(0x07, 7)}
+	pending := dialer.Record{StreamID: 7, Data: requestFrame(0x09, 7)}
+	writes := writeRecords(t, "Writes", first, other, second, pending)
+
+	// Stream 3 completes before stream 7. The last request on 7 has no response.
+	a := dialer.Record{StreamID: 7, Data: responseFrame(7, 10)}
+	b := dialer.Record{StreamID: 7, Data: responseFrame(7, 20)}
+	c := dialer.Record{StreamID: 3, Data: responseFrame(3, 30)}
+	reads := writeRecords(t, "Reads", c, a, b)
+
+	frames, _, err := loadResponseFramesFromFiles(reads, writes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(frames) != 3 {
+		t.Fatalf("loaded %d pairs, want 3", len(frames))
+	}
+	// The loader sorts streams and preserves recording order within each one.
+	for i, want := range []struct{ request, response dialer.Record }{
+		{other, c}, {first, a}, {second, b},
+	} {
+		if frames[i].Hash != dialer.GetFrameHash(want.request.Data, false) ||
+			!bytes.Equal(frames[i].Response, want.response.Data) {
+			t.Errorf("pair %d does not match the recorded request and response", i)
 		}
 	}
 }
