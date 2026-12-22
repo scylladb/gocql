@@ -127,16 +127,8 @@ func openRecordingFile(fname string) (*os.File, error) {
 // The files are opened O_APPEND under a name derived from the address and the source
 // port, and RecordDialer takes that port from the context -- which is 0 unless
 // shard-awareness is on. Every connection to a host therefore appends to the same pair
-// of files, and a directory reused across runs keeps accumulating. The loader survives
-// that only because it keys records by stream id and keeps the last one for each: the
-// recordings checked into tests/bench were 23 stacked sessions of the same 15 frames,
-// 345 records loading as 15, before they were regenerated. Anything the last session
-// did not overwrite is a record from an older one, paired with whatever response now
-// shares its stream id.
-//
-// So a recording directory has to be per run. Making the file name unique per
-// connection instead would need the replayer to stop deriving the same name from the
-// same two values, which is a different design than the one here.
+// of files. The connection ID keeps their streams separate, but a directory
+// reused across runs would still offer stale responses to matching requests.
 func NewConnectionRecorder(fname string, conn net.Conn, comp dialer.SegmentCompressor) (net.Conn, error) {
 	fd_writes, err := openRecordingFile(fname + "Writes")
 	if err != nil {
@@ -149,12 +141,13 @@ func NewConnectionRecorder(fname string, conn net.Conn, comp dialer.SegmentCompr
 	// Both directions share one Framing: the handshake fact that switches them to
 	// transport segments is carried by a response, and applies to requests too.
 	framing := dialer.NewFraming(comp)
+	connectionID := gocql.TimeUUID().String()
 	return &ConnectionRecorder{
 		fd_writes:    fd_writes,
 		fd_reads:     fd_reads,
 		orig:         conn,
-		read_record:  FrameWriter{framing: framing, decoder: framing.NewDecoder(), response: true},
-		write_record: FrameWriter{framing: framing, decoder: framing.NewDecoder()},
+		read_record:  FrameWriter{connectionID: connectionID, framing: framing, decoder: framing.NewDecoder(), response: true},
+		write_record: FrameWriter{connectionID: connectionID, framing: framing, decoder: framing.NewDecoder()},
 	}, nil
 }
 
@@ -167,8 +160,9 @@ func NewConnectionRecorder(fname string, conn net.Conn, comp dialer.SegmentCompr
 // depend on the protocol version and a v5 recording is stored unwrapped and
 // decompressed.
 type FrameWriter struct {
-	framing *dialer.Framing
-	decoder *dialer.Decoder
+	framing      *dialer.Framing
+	decoder      *dialer.Decoder
+	connectionID string
 	// response reports whether this direction carries responses. It decides which of
 	// the two handshake facts this direction can observe.
 	response bool
@@ -219,6 +213,7 @@ func (f *FrameWriter) record(frame []byte, file *os.File) error {
 	}
 
 	record := dialer.Record{
+		ConnectionID:  f.connectionID,
 		Data:          frame,
 		StreamID:      int(frame[2])<<8 | int(frame[3]),
 		UseMetadataID: f.useMetadataID,

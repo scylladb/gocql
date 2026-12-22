@@ -3,6 +3,7 @@ package replayer
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gocql/gocql"
 	"github.com/gocql/gocql/dialer"
 )
 
@@ -283,20 +285,20 @@ func TestLoadFramesFromFileLargeRecord(t *testing.T) {
 		t.Fatalf("the large record encodes to %d bytes, which does not exceed the old %d-byte cap", len(line), bufio.MaxScanTokenSize)
 	}
 
-	records, err := loadFramesFromFile(writeRecords(t, "Reads", big, small))
+	records, _, err := loadFramesFromFile(writeRecords(t, "Reads", big, small))
 	if err != nil {
 		t.Fatalf("loadFramesFromFile() error = %v, want nil", err)
 	}
 	if len(records) != 2 {
 		t.Fatalf("loaded %d records, want 2", len(records))
 	}
-	if !bytes.Equal(records[1].Data, big.Data) {
-		t.Errorf("record 1 holds %d bytes, want the %d recorded", len(records[1].Data), len(big.Data))
+	if !bytes.Equal(records[recordedStream{id: 1}][0].Data, big.Data) {
+		t.Errorf("record 1 holds %d bytes, want the %d recorded", len(records[recordedStream{id: 1}][0].Data), len(big.Data))
 	}
 	// The record that follows a large one must still be read, so a big frame cannot
 	// silently truncate a recording.
-	if !bytes.Equal(records[2].Data, small.Data) || !records[2].UseMetadataID {
-		t.Errorf("record 2 = %+v, want %+v", records[2], small)
+	if !bytes.Equal(records[recordedStream{id: 2}][0].Data, small.Data) || !records[recordedStream{id: 2}][0].UseMetadataID {
+		t.Errorf("record 2 = %+v, want %+v", records[recordedStream{id: 2}][0], small)
 	}
 }
 
@@ -323,18 +325,18 @@ func TestLoadFramesFromFileSkipsDamagedRecord(t *testing.T) {
 		t.Fatalf("writing %s: %v", path, err)
 	}
 
-	records, err := loadFramesFromFile(path)
+	records, _, err := loadFramesFromFile(path)
 	if err != nil {
 		t.Fatalf("loadFramesFromFile() error = %v, want nil", err)
 	}
 	if len(records) != 2 {
 		t.Fatalf("loaded %d records, want 2 (the damaged one skipped)", len(records))
 	}
-	if !bytes.Equal(records[1].Data, first.Data) {
-		t.Errorf("record 1 = %+v, want %+v", records[1], first)
+	if !bytes.Equal(records[recordedStream{id: 1}][0].Data, first.Data) {
+		t.Errorf("record 1 = %+v, want %+v", records[recordedStream{id: 1}][0], first)
 	}
-	if !bytes.Equal(records[3].Data, last.Data) {
-		t.Errorf("record 3 = %+v, want %+v, so a record without a trailing newline is still read", records[3], last)
+	if !bytes.Equal(records[recordedStream{id: 3}][0].Data, last.Data) {
+		t.Errorf("record 3 = %+v, want %+v, so a record without a trailing newline is still read", records[recordedStream{id: 3}][0], last)
 	}
 }
 
@@ -936,5 +938,241 @@ func TestConnectionReplayerCloseRacesPipelinedReplay(t *testing.T) {
 		case <-time.After(5 * time.Second):
 			t.Fatalf("iteration %d: Read did not return within 5s of Close", iter)
 		}
+	}
+}
+
+func TestLoadFramesReusedStreamID(t *testing.T) {
+	first := dialer.Record{ConnectionID: "one", StreamID: 7, Data: requestFrame(0x05, 7)}
+	other := dialer.Record{StreamID: 3, Data: requestFrame(0x0B, 3)}
+	second := dialer.Record{ConnectionID: "one", StreamID: 7, Data: requestFrame(0x07, 7)}
+	pending := dialer.Record{ConnectionID: "one", StreamID: 7, Data: requestFrame(0x09, 7)}
+	writes := writeRecords(t, "Writes", first, other, second, pending)
+
+	// Stream 3 completes before stream 7. The last request on 7 has no response.
+	a := dialer.Record{ConnectionID: "one", StreamID: 7, Data: responseFrame(7, 10)}
+	b := dialer.Record{ConnectionID: "one", StreamID: 7, Data: responseFrame(7, 20)}
+	c := dialer.Record{StreamID: 3, Data: responseFrame(3, 30)}
+	reads := writeRecords(t, "Reads", c, a, b)
+
+	frames, _, err := loadResponseFramesFromFiles(reads, writes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(frames) != 3 {
+		t.Fatalf("loaded %d pairs, want 3", len(frames))
+	}
+	// Pair within each stream, then retain the original write order.
+	for i, want := range []struct{ request, response dialer.Record }{
+		{first, a}, {other, c}, {second, b},
+	} {
+		if frames[i].Hash != dialer.GetFrameHash(want.request.Data, false) ||
+			!bytes.Equal(frames[i].Response, want.response.Data) {
+			t.Errorf("pair %d does not match the recorded request and response", i)
+		}
+	}
+}
+
+func TestLoadFramesAcrossReconnect(t *testing.T) {
+	pending := dialer.Record{ConnectionID: "old", StreamID: 7, Data: requestFrame(0x05, 7)}
+	request := dialer.Record{ConnectionID: "new", StreamID: 7, Data: requestFrame(0x07, 7)}
+	response := dialer.Record{ConnectionID: "new", StreamID: 7, Data: responseFrame(7, 10)}
+	writes := writeRecords(t, "Writes", pending, request)
+	reads := writeRecords(t, "Reads", response)
+	frames, _, err := loadResponseFramesFromFiles(reads, writes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(frames) != 1 || frames[0].Hash != dialer.GetFrameHash(request.Data, false) {
+		t.Fatal("response did not pair with the request on its own connection")
+	}
+
+	// Legacy recordings are still usable when the queues balance.
+	pending.ConnectionID, request.ConnectionID, response.ConnectionID = "", "", ""
+	writes = writeRecords(t, "Writes", pending, request)
+	reads = writeRecords(t, "Reads", response)
+	if _, _, err := loadResponseFramesFromFiles(reads, writes); err == nil {
+		t.Fatal("guessed a pair for an incomplete legacy stream")
+	}
+	reads = writeRecords(t, "Reads", response, response)
+	if frames, _, err := loadResponseFramesFromFiles(reads, writes); err != nil || len(frames) != 2 {
+		t.Fatalf("complete legacy stream: got %d pairs, err %v", len(frames), err)
+	}
+}
+
+func TestLoadFramesDamagedQueue(t *testing.T) {
+	request := dialer.Record{ConnectionID: "one", StreamID: 7, Data: requestFrame(0x07, 7)}
+	response := dialer.Record{ConnectionID: "one", StreamID: 7, Data: responseFrame(7, 10)}
+	writes := writeRecords(t, "Writes", request, request, request)
+	reads := writeRecords(t, "Reads", response)
+	line, err := os.ReadFile(reads)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(reads, bytes.Join([][]byte{line, line}, []byte("broken\n")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := loadResponseFramesFromFiles(reads, writes); err == nil {
+		t.Fatal("paired across a missing response")
+	}
+}
+
+func TestLoadFramesRejectedStartup(t *testing.T) {
+	probe := dialer.Record{Data: requestFrame(0x01, 0)}
+	rejected := dialer.Record{Data: []byte{0x83, 0, 0, 0, 0, 0, 0, 0, 6, 0, 0, 0, 0x0a, 0, 0}}
+	startup := dialer.Record{Data: requestFrame(0x01, 0)}
+	startup.Data[0] = 0x03
+	ready := dialer.Record{Data: []byte{0x83, 0, 0, 0, 2, 0, 0, 0, 0}}
+	writes := writeRecords(t, "Writes", probe, startup)
+	reads := writeRecords(t, "Reads", rejected, ready)
+	frames, proto, err := loadResponseFramesFromFiles(reads, writes)
+	if err != nil || proto != 3 || len(frames) != 2 {
+		t.Fatalf("got %d pairs at v%d, err %v; want both pairs and a v3 session", len(frames), proto, err)
+	}
+	for i, request := range []dialer.Record{probe, startup} {
+		c := newTestReplayer(proto, frames...)
+		if _, err := c.Write(request.Data); err != nil {
+			t.Fatal(err)
+		}
+		want := []dialer.Record{rejected, ready}[i].Data
+		buf := make([]byte, 64)
+		n, err := c.Read(buf)
+		if err != nil || !bytes.Equal(buf[:n], want) {
+			t.Fatalf("reply %d: got %x, err %v, want %x", i, buf[:n], err, want)
+		}
+	}
+}
+
+func TestReplayStartupRejectedAfterSupported(t *testing.T) {
+	options := dialer.Record{StreamID: 1, Data: optionsFrame(4)}
+	supported := dialer.Record{StreamID: 1, Data: []byte{0x84, 0, 0, 1, 6, 0, 0, 0, 2, 0, 0}}
+	startup := dialer.Record{Data: requestFrame(0x01, 0)}
+	rejected := dialer.Record{Data: []byte{0x84, 0, 0, 0, 0, 0, 0, 0, 6, 0, 0, 0, 0x0a, 0, 0}}
+	writes := writeRecords(t, "Writes", options, startup)
+	reads := writeRecords(t, "Reads", supported, rejected)
+	frames, proto, err := loadResponseFramesFromFiles(reads, writes)
+	if err != nil || proto != 4 || len(frames) != 2 {
+		t.Fatalf("got %d pairs at v%d, err %v", len(frames), proto, err)
+	}
+	c := newTestReplayer(proto, frames...)
+	for i, request := range []dialer.Record{options, startup} {
+		if _, err := c.Write(request.Data); err != nil {
+			t.Fatal(err)
+		}
+		want := []dialer.Record{supported, rejected}[i].Data
+		buf := make([]byte, 64)
+		n, err := c.Read(buf)
+		if err != nil || !bytes.Equal(buf[:n], want) {
+			t.Fatalf("reply %d: got %x, err %v, want %x", i, buf[:n], err, want)
+		}
+	}
+}
+
+func TestReplayRejectedOptions(t *testing.T) {
+	probe := dialer.Record{StreamID: 1, Data: optionsFrame(4)}
+	rejected := dialer.Record{StreamID: 1, Data: []byte{0x83, 0, 0, 1, 0, 0, 0, 0, 7, 0, 0, 0, 0x0a, 0, 1, 'a'}}
+	second := dialer.Record{StreamID: 1, Data: []byte{0x83, 0, 0, 1, 0, 0, 0, 0, 7, 0, 0, 0, 0x0a, 0, 1, 'b'}}
+	accepted := dialer.Record{StreamID: 1, Data: optionsFrame(3)}
+	supported := dialer.Record{StreamID: 1, Data: []byte{0x83, 0, 0, 1, 6, 0, 0, 0, 2, 0, 0}}
+	writes := writeRecords(t, "Writes", probe, probe, accepted)
+	reads := writeRecords(t, "Reads", rejected, second, supported)
+	frames, proto, err := loadResponseFramesFromFiles(reads, writes)
+	if err != nil || proto != 3 {
+		t.Fatalf("session version %d, err %v", proto, err)
+	}
+	c := newTestReplayer(proto, frames...)
+	for i, request := range []dialer.Record{probe, probe, probe, accepted} {
+		if _, err := c.Write(request.Data); err != nil {
+			t.Fatal(err)
+		}
+		want := []dialer.Record{rejected, second, rejected, supported}[i].Data
+		if got := readAll(t, c, len(want), 64); !bytes.Equal(got, want) {
+			t.Fatalf("reply %d: got %x, want %x", i, got, want)
+		}
+	}
+	if _, err := newTestReplayer(proto, frames...).Write(optionsFrame(5)); err == nil {
+		t.Fatal("accepted an unrecorded probe")
+	}
+}
+
+func TestReplayRepeatedRequestsInWriteOrder(t *testing.T) {
+	var writes, reads []dialer.Record
+	for i, id := range []int{7, 3, 7} {
+		writes = append(writes, dialer.Record{StreamID: id, Data: requestFrame(0x05, id)})
+		reply := responseFrame(id, 1)
+		reply[9] = byte(i)
+		reads = append(reads, dialer.Record{StreamID: id, Data: reply})
+	}
+	// The lower-numbered stream completes first.
+	frames, proto, err := loadResponseFramesFromFiles(writeRecords(t, "Reads", reads[1], reads[0], reads[2]), writeRecords(t, "Writes", writes...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := newTestReplayer(proto, frames...)
+	for i, want := range []byte{0, 1, 2, 0} {
+		if _, err := c.Write(requestFrame(0x05, i+10)); err != nil {
+			t.Fatal(err)
+		}
+		got := readAll(t, c, 10, 4)
+		if got[9] != want || int(got[3]) != i+10 {
+			t.Fatalf("response %d: got %x, want marker %d on stream %d", i, got, want, i+10)
+		}
+	}
+}
+
+func TestReplayHandshakeRedial(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		first   string
+		second  string
+		version byte
+	}{
+		{"same version", "first", "second", 4},
+		{"fallback", "first", "second", 3},
+		{"legacy fallback", "", "", 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			ctx := context.Background()
+			base := filepath.Join(dir, fmt.Sprintf("host-%d", gocql.ScyllaGetSourcePort(ctx)))
+			var writes, reads []dialer.Record
+			for i, id := range []string{tc.first, tc.second} {
+				v := byte(4)
+				reply := []byte{0x84, 0, 0, 0, 0, 0, 0, 0, 6, 0, 0, 0, 0x0a, 0, 0}
+				if i == 1 {
+					v = tc.version
+					reply = []byte{0x80 | v, 0, 0, 0, 2, 0, 0, 0, 0}
+				}
+				startup := requestFrame(0x01, 0)
+				startup[0] = v
+				writes = append(writes,
+					dialer.Record{ConnectionID: id, StreamID: 1, Data: optionsFrame(v)},
+					dialer.Record{ConnectionID: id, Data: startup})
+				reads = append(reads,
+					dialer.Record{ConnectionID: id, StreamID: 1, Data: []byte{0x80 | v, 0, 0, 1, 6, 0, 0, 0, 2, 0, 0}},
+					dialer.Record{ConnectionID: id, Data: reply})
+			}
+			writeRecordsTo(t, base+"Writes", writes...)
+			writeRecordsTo(t, base+"Reads", reads...)
+			d := NewReplayDialer(dir)
+			for _, offset := range []int{0, 2, 0} {
+				conn, err := d.DialContext(ctx, "tcp", "host")
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, i := range []int{offset, offset + 1} {
+					if _, err := conn.Write(writes[i].Data); err != nil {
+						t.Fatal(err)
+					}
+					buf := make([]byte, 64)
+					n, err := conn.Read(buf)
+					if err != nil || !bytes.Equal(buf[:n], reads[i].Data) {
+						t.Fatalf("reply %d: got %x, err %v, want %x", i, buf[:n], err, reads[i].Data)
+					}
+				}
+				if err := conn.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
 	}
 }

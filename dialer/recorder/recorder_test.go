@@ -1009,3 +1009,32 @@ func TestConnectionRecorderCloseDoesNotLatchItsOwnTeardown(t *testing.T) {
 		t.Errorf("Write returned %v, want the socket error to reach the caller", err)
 	}
 }
+
+func TestConnectionRecorderStampsBothDirections(t *testing.T) {
+	fname := filepath.Join(t.TempDir(), "conn")
+	for range 2 {
+		rec, err := NewConnectionRecorder(fname, &stubConn{readData: optionsFrame(0x84)}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rec.Write(optionsFrame(0x04)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rec.Read(make([]byte, 64)); err != nil {
+			t.Fatal(err)
+		}
+		if err := rec.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writes := recordedFrames(t, fname+"Writes")
+	reads := recordedFrames(t, fname+"Reads")
+	if len(writes) != 2 || len(reads) != 2 || writes[0].ConnectionID == writes[1].ConnectionID {
+		t.Fatal("expected two distinct connections")
+	}
+	for i, w := range writes {
+		if w.ConnectionID == "" || w.ConnectionID != reads[i].ConnectionID {
+			t.Fatalf("connection %d has inconsistent stamps", i)
+		}
+	}
+}
