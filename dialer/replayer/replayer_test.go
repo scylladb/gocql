@@ -959,9 +959,9 @@ func TestLoadFramesReusedStreamID(t *testing.T) {
 	if len(frames) != 3 {
 		t.Fatalf("loaded %d pairs, want 3", len(frames))
 	}
-	// The loader sorts streams and preserves recording order within each one.
+	// Pair within each stream, then retain the original write order.
 	for i, want := range []struct{ request, response dialer.Record }{
-		{other, c}, {first, a}, {second, b},
+		{first, a}, {other, c}, {second, b},
 	} {
 		if frames[i].Hash != dialer.GetFrameHash(want.request.Data, false) ||
 			!bytes.Equal(frames[i].Response, want.response.Data) {
@@ -1025,5 +1025,53 @@ func TestLoadFramesRejectedStartup(t *testing.T) {
 	frames, proto, err := loadResponseFramesFromFiles(reads, writes)
 	if err != nil || proto != 3 || len(frames) != 1 || !bytes.Equal(frames[0].Response, ready.Data) {
 		t.Fatalf("got %d pairs at v%d, err %v; want only the v3 session", len(frames), proto, err)
+	}
+}
+
+func TestReplayRejectedOptions(t *testing.T) {
+	probe := dialer.Record{StreamID: 1, Data: optionsFrame(4)}
+	rejected := dialer.Record{StreamID: 1, Data: []byte{0x83, 0, 0, 1, 0, 0, 0, 0, 6, 0, 0, 0, 0x0a, 0, 0}}
+	accepted := dialer.Record{StreamID: 1, Data: optionsFrame(3)}
+	supported := dialer.Record{StreamID: 1, Data: []byte{0x83, 0, 0, 1, 6, 0, 0, 0, 2, 0, 0}}
+	writes := writeRecords(t, "Writes", probe, accepted)
+	reads := writeRecords(t, "Reads", rejected, supported)
+	frames, proto, err := loadResponseFramesFromFiles(reads, writes)
+	if err != nil || proto != 3 {
+		t.Fatalf("session version %d, err %v", proto, err)
+	}
+	for i, request := range []dialer.Record{probe, accepted} {
+		c := newTestReplayer(proto, frames...)
+		if _, err := c.Write(request.Data); err != nil {
+			t.Fatal(err)
+		}
+		want := []dialer.Record{rejected, supported}[i].Data
+		if got := readAll(t, c, len(want), 64); !bytes.Equal(got, want) {
+			t.Fatalf("reply %d: got %x, want %x", i, got, want)
+		}
+	}
+}
+
+func TestReplayRepeatedRequestsInWriteOrder(t *testing.T) {
+	var writes, reads []dialer.Record
+	for i, id := range []int{7, 3, 7} {
+		writes = append(writes, dialer.Record{StreamID: id, Data: requestFrame(0x05, id)})
+		reply := responseFrame(id, 1)
+		reply[9] = byte(i)
+		reads = append(reads, dialer.Record{StreamID: id, Data: reply})
+	}
+	// The lower-numbered stream completes first.
+	frames, proto, err := loadResponseFramesFromFiles(writeRecords(t, "Reads", reads[1], reads[0], reads[2]), writeRecords(t, "Writes", writes...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := newTestReplayer(proto, frames...)
+	for i, want := range []byte{0, 1, 2, 0} {
+		if _, err := c.Write(requestFrame(0x05, i+10)); err != nil {
+			t.Fatal(err)
+		}
+		got := readAll(t, c, 10, 4)
+		if got[9] != want || int(got[3]) != i+10 {
+			t.Fatalf("response %d: got %x, want marker %d on stream %d", i, got, want, i+10)
+		}
 	}
 }
