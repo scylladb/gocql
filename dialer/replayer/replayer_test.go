@@ -1023,8 +1023,45 @@ func TestLoadFramesRejectedStartup(t *testing.T) {
 	writes := writeRecords(t, "Writes", probe, startup)
 	reads := writeRecords(t, "Reads", rejected, ready)
 	frames, proto, err := loadResponseFramesFromFiles(reads, writes)
-	if err != nil || proto != 3 || len(frames) != 1 || !bytes.Equal(frames[0].Response, ready.Data) {
-		t.Fatalf("got %d pairs at v%d, err %v; want only the v3 session", len(frames), proto, err)
+	if err != nil || proto != 3 || len(frames) != 2 {
+		t.Fatalf("got %d pairs at v%d, err %v; want both pairs and a v3 session", len(frames), proto, err)
+	}
+	for i, request := range []dialer.Record{probe, startup} {
+		c := newTestReplayer(proto, frames...)
+		if _, err := c.Write(request.Data); err != nil {
+			t.Fatal(err)
+		}
+		want := []dialer.Record{rejected, ready}[i].Data
+		buf := make([]byte, 64)
+		n, err := c.Read(buf)
+		if err != nil || !bytes.Equal(buf[:n], want) {
+			t.Fatalf("reply %d: got %x, err %v, want %x", i, buf[:n], err, want)
+		}
+	}
+}
+
+func TestReplayStartupRejectedAfterSupported(t *testing.T) {
+	options := dialer.Record{StreamID: 1, Data: optionsFrame(4)}
+	supported := dialer.Record{StreamID: 1, Data: []byte{0x84, 0, 0, 1, 6, 0, 0, 0, 2, 0, 0}}
+	startup := dialer.Record{Data: requestFrame(0x01, 0)}
+	rejected := dialer.Record{Data: []byte{0x84, 0, 0, 0, 0, 0, 0, 0, 6, 0, 0, 0, 0x0a, 0, 0}}
+	writes := writeRecords(t, "Writes", options, startup)
+	reads := writeRecords(t, "Reads", supported, rejected)
+	frames, proto, err := loadResponseFramesFromFiles(reads, writes)
+	if err != nil || proto != 4 || len(frames) != 2 {
+		t.Fatalf("got %d pairs at v%d, err %v", len(frames), proto, err)
+	}
+	c := newTestReplayer(proto, frames...)
+	for i, request := range []dialer.Record{options, startup} {
+		if _, err := c.Write(request.Data); err != nil {
+			t.Fatal(err)
+		}
+		want := []dialer.Record{supported, rejected}[i].Data
+		buf := make([]byte, 64)
+		n, err := c.Read(buf)
+		if err != nil || !bytes.Equal(buf[:n], want) {
+			t.Fatalf("reply %d: got %x, err %v, want %x", i, buf[:n], err, want)
+		}
 	}
 }
 

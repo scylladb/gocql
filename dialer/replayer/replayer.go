@@ -374,9 +374,9 @@ func (c *ConnectionReplayer) matchRequest(frame []byte) error {
 	// otherwise serve it responses whose version byte it rejects deep inside
 	// readHeader, far from the cause.
 	if live := dialer.FrameProtoVersion(frame); c.recordedProto != 0 && live != c.recordedProto {
-		// An OPTIONS probe may have been rejected before the driver
+		// A STARTUP or OPTIONS probe may have been rejected before the driver
 		// settled on the recorded version. Only replay that exact rejection.
-		if len(frame) >= 9 && frame[4] == 0x05 && c.queueReply(frame, dialer.GetFrameHash(frame, false), true) {
+		if negotiationProbe(frame) && c.queueReply(frame, dialer.GetFrameHash(frame, false), true) {
 			return nil
 		}
 		return fmt.Errorf("gocql/dialer: recording is protocol v%d but the driver is replaying it at protocol v%d", c.recordedProto, live)
@@ -560,6 +560,10 @@ func loadFramesFromFile(filename string) (map[recordedStream][]fileRecord, bool,
 	return records, damaged, nil
 }
 
+func negotiationProbe(frame []byte) bool {
+	return len(frame) >= 9 && (frame[4] == 0x01 || frame[4] == 0x05) // STARTUP or OPTIONS
+}
+
 // Only a plain ERROR frame has the code immediately after the header.
 func protocolError(response []byte) bool {
 	return len(response) >= 13 && response[1] == 0 && response[4] == 0 &&
@@ -641,20 +645,12 @@ func loadResponseFramesFromFiles(read_file, write_file string) ([]*FrameRecorded
 		}
 		for i, request := range requests {
 			// Rejected discovery probes do not establish the session version.
-			rejectedOptions := false
-			if len(paired) != 0 && len(request.Data) >= 9 && protocolError(responses[i].Data) {
-				switch request.Data[4] {
-				case 0x01: // STARTUP
-					continue
-				case 0x05: // OPTIONS
-					rejectedOptions = true
-				}
-			}
+			rejected := len(paired) != 0 && negotiationProbe(request.Data) && protocolError(responses[i].Data)
 			seen := request.Proto
 			if seen == 0 {
 				seen = dialer.FrameProtoVersion(request.Data)
 			}
-			if seen != 0 && !rejectedOptions {
+			if seen != 0 && !rejected {
 				if proto, err = agree(proto, seen); err != nil {
 					return nil, 0, err
 				}
