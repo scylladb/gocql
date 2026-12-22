@@ -3,6 +3,7 @@ package replayer
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gocql/gocql"
 	"github.com/gocql/gocql/dialer"
 )
 
@@ -1114,5 +1116,63 @@ func TestReplayRepeatedRequestsInWriteOrder(t *testing.T) {
 		if got[9] != want || int(got[3]) != i+10 {
 			t.Fatalf("response %d: got %x, want marker %d on stream %d", i, got, want, i+10)
 		}
+	}
+}
+
+func TestReplayHandshakeRedial(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		first   string
+		second  string
+		version byte
+	}{
+		{"same version", "first", "second", 4},
+		{"fallback", "first", "second", 3},
+		{"legacy fallback", "", "", 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			ctx := context.Background()
+			base := filepath.Join(dir, fmt.Sprintf("host-%d", gocql.ScyllaGetSourcePort(ctx)))
+			var writes, reads []dialer.Record
+			for i, id := range []string{tc.first, tc.second} {
+				v := byte(4)
+				reply := []byte{0x84, 0, 0, 0, 0, 0, 0, 0, 6, 0, 0, 0, 0x0a, 0, 0}
+				if i == 1 {
+					v = tc.version
+					reply = []byte{0x80 | v, 0, 0, 0, 2, 0, 0, 0, 0}
+				}
+				startup := requestFrame(0x01, 0)
+				startup[0] = v
+				writes = append(writes,
+					dialer.Record{ConnectionID: id, StreamID: 1, Data: optionsFrame(v)},
+					dialer.Record{ConnectionID: id, Data: startup})
+				reads = append(reads,
+					dialer.Record{ConnectionID: id, StreamID: 1, Data: []byte{0x80 | v, 0, 0, 1, 6, 0, 0, 0, 2, 0, 0}},
+					dialer.Record{ConnectionID: id, Data: reply})
+			}
+			writeRecordsTo(t, base+"Writes", writes...)
+			writeRecordsTo(t, base+"Reads", reads...)
+			d := NewReplayDialer(dir)
+			for _, offset := range []int{0, 2, 0} {
+				conn, err := d.DialContext(ctx, "tcp", "host")
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, i := range []int{offset, offset + 1} {
+					if _, err := conn.Write(writes[i].Data); err != nil {
+						t.Fatal(err)
+					}
+					buf := make([]byte, 64)
+					n, err := conn.Read(buf)
+					if err != nil || !bytes.Equal(buf[:n], reads[i].Data) {
+						t.Fatalf("reply %d: got %x, err %v, want %x", i, buf[:n], err, reads[i].Data)
+					}
+				}
+				if err := conn.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
 	}
 }

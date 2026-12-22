@@ -49,20 +49,36 @@ func NewReplayDialer(dir string, opts ...Option) *ReplayDialer {
 }
 
 type ReplayDialer struct {
-	dir  string
-	comp dialer.SegmentCompressor
+	dir        string
+	comp       dialer.SegmentCompressor
+	handshakes sync.Map // recording path -> *handshakeProgress
 	net.Dialer
 }
 
 func (d *ReplayDialer) DialContext(ctx context.Context, network, addr string) (conn net.Conn, err error) {
 	sourcePort := gocql.ScyllaGetSourcePort(ctx)
-	return NewConnectionReplayer(path.Join(d.dir, fmt.Sprintf("%s-%d", addr, sourcePort)), d.comp)
+	fname := path.Join(d.dir, fmt.Sprintf("%s-%d", addr, sourcePort))
+	c, err := openRecording(fname, d.comp)
+	if err != nil {
+		return nil, err
+	}
+	progress, _ := d.handshakes.LoadOrStore(fname, &handshakeProgress{next: make(map[int64]int)})
+	c.handshake = progress.(*handshakeProgress)
+	return c, nil
 }
 
 // NewConnectionReplayer answers requests from the recording at fname.
 //
 // comp may be nil; see WithSegmentCompressor for when it is needed.
 func NewConnectionReplayer(fname string, comp dialer.SegmentCompressor) (net.Conn, error) {
+	c, err := openRecording(fname, comp)
+	if err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+func openRecording(fname string, comp dialer.SegmentCompressor) (*ConnectionReplayer, error) {
 	frames, proto, err := loadResponseFramesFromFiles(fname+"Reads", fname+"Writes")
 	if err != nil {
 		return nil, err
@@ -108,6 +124,8 @@ type ConnectionReplayer struct {
 	// It leads the struct only to keep the pointer-bearing fields contiguous, which the
 	// fieldalignment vet check requires -- an error is two words of pointers.
 	failed error
+
+	handshake *handshakeProgress
 
 	// ready wakes awaitPendingFrame: signalled per queued response, broadcast by Close.
 	replies           map[int64]*replySequence // writer-owned, built on first use
@@ -356,6 +374,13 @@ func (c *ConnectionReplayer) Write(b []byte) (n int, err error) {
 	return len(b), nil
 }
 
+// A rejected handshake ends the connection. Keep only negotiation cursors
+// across dials, leaving ordinary query sequences local to each connection.
+type handshakeProgress struct {
+	next map[int64]int
+	mu   sync.Mutex
+}
+
 type replySequence struct {
 	indices []int
 	next    int
@@ -375,7 +400,7 @@ func (c *ConnectionReplayer) matchRequest(frame []byte) error {
 	// readHeader, far from the cause.
 	if live := dialer.FrameProtoVersion(frame); c.recordedProto != 0 && live != c.recordedProto {
 		// A STARTUP or OPTIONS probe may have been rejected before the driver
-		// settled on the recorded version. Only replay that exact rejection.
+		// settled on the recorded version. Replay the failed handshake only.
 		if negotiationProbe(frame) && c.queueReply(frame, dialer.GetFrameHash(frame, false), true) {
 			return nil
 		}
@@ -411,7 +436,7 @@ func (c *ConnectionReplayer) matchRequest(frame []byte) error {
 }
 
 // queueReply advances a request's sequence in recording order. A probe at a
-// different version can only consume a recorded protocol rejection.
+// different version can only consume a rejection or its preceding SUPPORTED.
 func (c *ConnectionReplayer) queueReply(frame []byte, hash int64, rejectedOnly bool) bool {
 	// Index once so advancing through a repeated request does not require
 	// rescanning the recording on each benchmark iteration.
@@ -426,11 +451,18 @@ func (c *ConnectionReplayer) queueReply(frame []byte, hash int64, rejectedOnly b
 		}
 	}
 	if seq := c.replies[hash]; seq != nil {
+		if c.handshake != nil && len(seq.indices) > 1 && negotiationProbe(frame) {
+			h := c.handshake
+			h.mu.Lock()
+			seq.next = h.next[hash] % len(seq.indices)
+			h.next[hash] = (seq.next + 1) % len(seq.indices)
+			h.mu.Unlock()
+		}
 		for range seq.indices {
 			i := seq.indices[seq.next]
 			// Wrap independently so the recording can serve another iteration.
 			seq.next = (seq.next + 1) % len(seq.indices)
-			if rejectedOnly && !protocolError(c.frames[i].Response) {
+			if rejectedOnly && !protocolError(c.frames[i].Response) && !supportedOptions(frame, c.frames[i].Response) {
 				continue
 			}
 			c.pushStreamIDToReplay(frame, i)
@@ -564,6 +596,10 @@ func negotiationProbe(frame []byte) bool {
 	return len(frame) >= 9 && (frame[4] == 0x01 || frame[4] == 0x05) // STARTUP or OPTIONS
 }
 
+func supportedOptions(request, response []byte) bool {
+	return len(request) >= 9 && request[4] == 0x05 && len(response) >= 9 && response[4] == 0x06
+}
+
 // Only a plain ERROR frame has the code immediately after the header.
 func protocolError(response []byte) bool {
 	return len(response) >= 13 && response[1] == 0 && response[4] == 0 &&
@@ -628,6 +664,16 @@ func loadResponseFramesFromFiles(read_file, write_file string) ([]*FrameRecorded
 		}
 		return seen, nil
 	}
+	// OPTIONS and STARTUP may use different streams. A SUPPORTED response
+	// does not establish a session if STARTUP on that connection failed.
+	// For legacy recordings without connection IDs require adjacent writes.
+	type attempt struct {
+		connection string
+		position   int
+		proto      byte
+	}
+	options := make([]attempt, 0)
+	rejectedStartups := make(map[attempt]bool)
 	for _, streamID := range source {
 		// A stream ID may be reused after its response arrives. Other streams
 		// can finish out of order, so pair occurrences within each stream.
@@ -650,6 +696,21 @@ func loadResponseFramesFromFiles(read_file, write_file string) ([]*FrameRecorded
 			if seen == 0 {
 				seen = dialer.FrameProtoVersion(request.Data)
 			}
+			if len(paired) != 0 && negotiationProbe(request.Data) {
+				key := attempt{request.ConnectionID, 0, seen}
+				if key.connection == "" {
+					key.position = request.position
+				}
+				if rejected && request.Data[4] == 0x01 {
+					if key.connection == "" {
+						key.position--
+					}
+					rejectedStartups[key] = true
+				} else if supportedOptions(request.Data, responses[i].Data) {
+					options = append(options, key)
+					seen = 0 // decide after pairing all streams
+				}
+			}
 			if seen != 0 && !rejected {
 				if proto, err = agree(proto, seen); err != nil {
 					return nil, 0, err
@@ -662,6 +723,21 @@ func loadResponseFramesFromFiles(read_file, write_file string) ([]*FrameRecorded
 				}
 			}
 		}
+	}
+	var fallback byte
+	for _, key := range options {
+		if rejectedStartups[key] {
+			fallback = key.proto
+			continue
+		}
+		if key.proto != 0 {
+			if proto, err = agree(proto, key.proto); err != nil {
+				return nil, 0, err
+			}
+		}
+	}
+	if proto == 0 {
+		proto = fallback
 	}
 	return slices.DeleteFunc(frames, func(f *FrameRecorded) bool { return f == nil }), proto, nil
 }
