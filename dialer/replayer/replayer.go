@@ -376,14 +376,8 @@ func (c *ConnectionReplayer) matchRequest(frame []byte) error {
 	if live := dialer.FrameProtoVersion(frame); c.recordedProto != 0 && live != c.recordedProto {
 		// An OPTIONS probe may have been rejected before the driver
 		// settled on the recorded version. Only replay that exact rejection.
-		if len(frame) >= 9 && frame[4] == 0x05 {
-			hash := dialer.GetFrameHash(frame, false)
-			for i, q := range c.frames {
-				if q.Hash == hash && protocolError(q.Response) {
-					c.pushStreamIDToReplay(frame, i)
-					return nil
-				}
-			}
+		if len(frame) >= 9 && frame[4] == 0x05 && c.queueReply(frame, dialer.GetFrameHash(frame, false), true) {
+			return nil
 		}
 		return fmt.Errorf("gocql/dialer: recording is protocol v%d but the driver is replaying it at protocol v%d", c.recordedProto, live)
 	}
@@ -403,6 +397,22 @@ func (c *ConnectionReplayer) matchRequest(frame []byte) error {
 	}
 	writeHash := dialer.GetFrameHash(frame, c.useMetadataID)
 
+	if c.queueReply(frame, writeHash, false) {
+		return nil
+	}
+
+	// Deliberately a panic rather than a returned error. A request with no recorded
+	// response means the recording does not match the driver that is replaying it,
+	// which no amount of retrying fixes — and returning an error here would be
+	// handled as a connection failure and retried or reported far from the cause.
+	// The replay benchmarks depend on this being loud: it is what makes them a
+	// regression test for the frame hashing rather than a timing measurement.
+	panic(fmt.Errorf("unable to find a response to replay"))
+}
+
+// queueReply advances a request's sequence in recording order. A probe at a
+// different version can only consume a recorded protocol rejection.
+func (c *ConnectionReplayer) queueReply(frame []byte, hash int64, rejectedOnly bool) bool {
 	// Index once so advancing through a repeated request does not require
 	// rescanning the recording on each benchmark iteration.
 	if c.replies == nil {
@@ -415,20 +425,19 @@ func (c *ConnectionReplayer) matchRequest(frame []byte) error {
 			seq.indices = append(seq.indices, i)
 		}
 	}
-	if seq := c.replies[writeHash]; seq != nil {
-		c.pushStreamIDToReplay(frame, seq.indices[seq.next])
-		// Wrap independently so the recording can serve another iteration.
-		seq.next = (seq.next + 1) % len(seq.indices)
-		return nil
+	if seq := c.replies[hash]; seq != nil {
+		for range seq.indices {
+			i := seq.indices[seq.next]
+			// Wrap independently so the recording can serve another iteration.
+			seq.next = (seq.next + 1) % len(seq.indices)
+			if rejectedOnly && !protocolError(c.frames[i].Response) {
+				continue
+			}
+			c.pushStreamIDToReplay(frame, i)
+			return true
+		}
 	}
-
-	// Deliberately a panic rather than a returned error. A request with no recorded
-	// response means the recording does not match the driver that is replaying it,
-	// which no amount of retrying fixes — and returning an error here would be
-	// handled as a connection failure and retried or reported far from the cause.
-	// The replay benchmarks depend on this being loud: it is what makes them a
-	// regression test for the frame hashing rather than a timing measurement.
-	panic(fmt.Errorf("unable to find a response to replay"))
+	return false
 }
 
 // Close wakes a parked reader into io.EOF and fails later requests. It is idempotent.

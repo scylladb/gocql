@@ -1030,24 +1030,28 @@ func TestLoadFramesRejectedStartup(t *testing.T) {
 
 func TestReplayRejectedOptions(t *testing.T) {
 	probe := dialer.Record{StreamID: 1, Data: optionsFrame(4)}
-	rejected := dialer.Record{StreamID: 1, Data: []byte{0x83, 0, 0, 1, 0, 0, 0, 0, 6, 0, 0, 0, 0x0a, 0, 0}}
+	rejected := dialer.Record{StreamID: 1, Data: []byte{0x83, 0, 0, 1, 0, 0, 0, 0, 7, 0, 0, 0, 0x0a, 0, 1, 'a'}}
+	second := dialer.Record{StreamID: 1, Data: []byte{0x83, 0, 0, 1, 0, 0, 0, 0, 7, 0, 0, 0, 0x0a, 0, 1, 'b'}}
 	accepted := dialer.Record{StreamID: 1, Data: optionsFrame(3)}
 	supported := dialer.Record{StreamID: 1, Data: []byte{0x83, 0, 0, 1, 6, 0, 0, 0, 2, 0, 0}}
-	writes := writeRecords(t, "Writes", probe, accepted)
-	reads := writeRecords(t, "Reads", rejected, supported)
+	writes := writeRecords(t, "Writes", probe, probe, accepted)
+	reads := writeRecords(t, "Reads", rejected, second, supported)
 	frames, proto, err := loadResponseFramesFromFiles(reads, writes)
 	if err != nil || proto != 3 {
 		t.Fatalf("session version %d, err %v", proto, err)
 	}
-	for i, request := range []dialer.Record{probe, accepted} {
-		c := newTestReplayer(proto, frames...)
+	c := newTestReplayer(proto, frames...)
+	for i, request := range []dialer.Record{probe, probe, probe, accepted} {
 		if _, err := c.Write(request.Data); err != nil {
 			t.Fatal(err)
 		}
-		want := []dialer.Record{rejected, supported}[i].Data
+		want := []dialer.Record{rejected, second, rejected, supported}[i].Data
 		if got := readAll(t, c, len(want), 64); !bytes.Equal(got, want) {
 			t.Fatalf("reply %d: got %x, want %x", i, got, want)
 		}
+	}
+	if _, err := newTestReplayer(proto, frames...).Write(optionsFrame(5)); err == nil {
+		t.Fatal("accepted an unrecorded probe")
 	}
 }
 
