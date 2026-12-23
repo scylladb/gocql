@@ -474,7 +474,7 @@ func (pool *hostConnPool) fill() (done <-chan struct{}) {
 			return
 		}
 		// notify the session that this node is connected
-		go pool.notifyNodeConnected(true)
+		pool.notifyNodeConnected(true)
 
 		// filled one, let's reload it to see if it has changed
 		pool.mu.RLock()
@@ -519,8 +519,9 @@ func (pool *hostConnPool) logConnectErr(err error) {
 	}
 	if opErr, ok := err.(*net.OpError); ok && (opErr.Op == "dial" || opErr.Op == "read") {
 		// connection refused
-		// these are typical during a node outage so avoid log spam.
-		if debug.Enabled {
+		// Report startup failures even without debug logging. Once initialized,
+		// these are typical during a node outage, so avoid log spam.
+		if !pool.session.initialized() || debug.Enabled {
 			pool.logger.Printf("unable to dial %q: %v\n", pool.host, err)
 		}
 	} else if err != nil {

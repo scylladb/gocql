@@ -213,7 +213,7 @@ type ClusterConfig struct {
 	// ConnectTimeout is applied to the connection setup queries independently.
 	// ConnectTimeout also limits the duration of dialing a new TCP connection
 	// in case there is no Dialer nor HostDialer configured.
-	// ConnectTimeout has a default value of 11 seconds.
+	// ConnectTimeout has a default value of 60 seconds.
 	ConnectTimeout time.Duration
 	// Port used when dialing.
 	//

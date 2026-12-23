@@ -28,10 +28,12 @@
 package gocql
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"strconv"
 	"strings"
@@ -728,6 +730,60 @@ func TestHostConnPoolNotifyNodeConnected(t *testing.T) {
 type poolFillPolicy struct {
 	roundRobinHostPolicy
 	up chan struct{}
+}
+
+type blockingHostUpPolicy struct {
+	HostSelectionPolicy
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (p *blockingHostUpPolicy) HostUp(host *HostInfo) {
+	close(p.entered)
+	<-p.release
+	p.HostSelectionPolicy.HostUp(host)
+}
+
+func TestHostConnPoolFillAnnouncesHostBeforeReturning(t *testing.T) {
+	policy := &blockingHostUpPolicy{
+		HostSelectionPolicy: RoundRobinHostPolicy(),
+		entered:             make(chan struct{}),
+		release:             make(chan struct{}),
+	}
+	session, host := newPoolFillTestSession(t, nil, policy)
+	pool := newHostConnPool(session, host, 1, "")
+	t.Cleanup(pool.Close)
+	unblock := sync.OnceFunc(func() { close(policy.release) })
+	t.Cleanup(unblock)
+	done := make(chan struct{})
+	go func() { pool.fill(); close(done) }()
+	select {
+	case <-policy.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first connection did not announce HostUp")
+	}
+	select {
+	case <-done:
+		t.Fatal("fill returned before HostUp completed")
+	case <-time.After(100 * time.Millisecond):
+	}
+	unblock()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("fill did not return after HostUp completed")
+	}
+}
+
+func TestHostConnPoolLogsStartupDialFailure(t *testing.T) {
+	var output bytes.Buffer
+	session := &Session{}
+	pool := &hostConnPool{session: session, logger: log.New(&output, "", 0)}
+	err := &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("startup dial failed")}
+	pool.logConnectErr(err)
+	if !strings.Contains(output.String(), err.Error()) {
+		t.Fatalf("startup failure was not logged: %q", output.String())
+	}
 }
 
 func (p *poolFillPolicy) HostUp(host *HostInfo) {
