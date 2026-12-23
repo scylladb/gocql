@@ -43,6 +43,7 @@ import (
 	"time"
 
 	"github.com/gocql/gocql/debounce"
+	"github.com/gocql/gocql/internal/debug"
 )
 
 func TestSetupTLSConfig(t *testing.T) {
@@ -676,6 +677,96 @@ type poolFillDialer struct {
 	once    sync.Once
 }
 
+type failingPoolDialer struct {
+	attempts atomic.Int32
+	err      error
+}
+
+func (d *failingPoolDialer) DialHost(context.Context, *HostInfo) (*DialedHost, error) {
+	d.attempts.Add(1)
+	if d.err != nil {
+		return nil, d.err
+	}
+	return nil, errors.New("pool connection failed")
+}
+
+type intervalCountingPolicy struct {
+	attempts  int
+	intervals atomic.Int32
+}
+
+func (p *intervalCountingPolicy) GetMaxRetries() int { return p.attempts }
+func (p *intervalCountingPolicy) GetInterval(int) time.Duration {
+	p.intervals.Add(1)
+	return 0
+}
+
+func TestHostConnPoolWaitsOnlyBetweenAttempts(t *testing.T) {
+	for _, attempts := range []int{0, 1, 3} {
+		t.Run(strconv.Itoa(attempts), func(t *testing.T) {
+			dialer := &failingPoolDialer{}
+			session, host := newPoolFillTestSession(t, dialer, RoundRobinHostPolicy())
+			pool := newHostConnPool(session, host, 1, "")
+			t.Cleanup(pool.Close)
+			policy := &intervalCountingPolicy{attempts: attempts}
+			pool.fillWithPolicy(policy, true)
+			if got := dialer.attempts.Load(); got != int32(attempts) {
+				t.Fatalf("made %d attempts, want %d", got, attempts)
+			}
+			if got := policy.intervals.Load(); got != int32(max(attempts-1, 0)) {
+				t.Fatalf("requested %d retry intervals for %d attempts", got, attempts)
+			}
+		})
+	}
+}
+
+func TestHostConnPoolLogsLateInitialFailure(t *testing.T) {
+	for _, initial := range []bool{true, false} {
+		t.Run(strconv.FormatBool(initial), func(t *testing.T) {
+			err := &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("late initial dial failed")}
+			session, host := newPoolFillTestSession(t, &failingPoolDialer{err: err}, RoundRobinHostPolicy())
+			capture := &recordingLogger{}
+			session.logger = capture
+			session.sessionStateMu.Lock()
+			session.isInitialized = true
+			session.sessionStateMu.Unlock()
+			pool := newHostConnPool(session, host, 1, "")
+			t.Cleanup(pool.Close)
+			if initial {
+				pool.fillWithPolicy(session.cfg.InitialReconnectionPolicy, true)
+			} else {
+				pool.fill()
+			}
+			logged := strings.Contains(capture.String(), err.Error())
+			if want := initial || debug.Enabled; logged != want {
+				t.Fatalf("logged late failure = %v, want %v", logged, want)
+			}
+		})
+	}
+}
+
+func TestHostConnPoolRefillUsesReconnectionPolicy(t *testing.T) {
+	dialer := &failingPoolDialer{}
+	session, host := newPoolFillTestSession(t, dialer, RoundRobinHostPolicy())
+	session.cfg.InitialReconnectionPolicy = &NoReconnectionPolicy{}
+	session.cfg.ReconnectionPolicy = &ConstantReconnectionPolicy{MaxRetries: 3}
+	pool := newHostConnPool(session, host, 1, "")
+	t.Cleanup(pool.Close)
+	pool.fill()
+	if got := dialer.attempts.Load(); got != 3 {
+		t.Fatalf("refill made %d attempts, want 3", got)
+	}
+}
+
+func TestPolicyConnPoolDoesNotAddHostsAfterClose(t *testing.T) {
+	session, host := newPoolFillTestSession(t, nil, RoundRobinHostPolicy())
+	session.pool.Close()
+	session.pool.addHostWithPolicy(host, session.cfg.InitialReconnectionPolicy, true)
+	if _, ok := session.pool.getPool(host); ok {
+		t.Fatal("startup added a host pool after session close")
+	}
+}
+
 func (d *poolFillDialer) DialHost(ctx context.Context, host *HostInfo) (*DialedHost, error) {
 	d.once.Do(func() { close(d.started) })
 	select {
@@ -780,7 +871,7 @@ func TestHostConnPoolLogsStartupDialFailure(t *testing.T) {
 	session := &Session{}
 	pool := &hostConnPool{session: session, logger: log.New(&output, "", 0)}
 	err := &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("startup dial failed")}
-	pool.logConnectErr(err)
+	pool.logConnectErr(err, false)
 	if !strings.Contains(output.String(), err.Error()) {
 		t.Fatalf("startup failure was not logged: %q", output.String())
 	}

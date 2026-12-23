@@ -724,6 +724,9 @@ func (t *tokenAwareHostPolicy) IsLocal(host *HostInfo) bool {
 func (t *tokenAwareHostPolicy) KeyspaceChanged(update KeyspaceUpdateEvent) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.getKeyspaceMetadata == nil {
+		return
+	}
 	meta := t.getMetadataForUpdate()
 	t.updateReplicas(meta, update.Keyspace)
 	t.metadata.Store(meta)
@@ -1228,6 +1231,10 @@ func (d *dcAwareRR) IsOperational(session *Session) error {
 	return fmt.Errorf("gocql: datacenter %s in the policy was not found in the topology - probable DC aware policy misconfiguration", d.local)
 }
 
+func (d *dcAwareRR) canUseHost(host *HostInfo) bool {
+	return !d.disableDCFailover || d.IsLocal(host)
+}
+
 func (d *dcAwareRR) IsLocal(host *HostInfo) bool {
 	return host.DataCenter() == d.local
 }
@@ -1392,6 +1399,10 @@ func (d *rackAwareRR) HostTier(host *HostInfo) uint {
 	}
 }
 
+func (d *rackAwareRR) canUseHost(host *HostInfo) bool {
+	return !d.disableDCFailover || host.DataCenter() == d.localDC
+}
+
 func (d *rackAwareRR) IsLocal(host *HostInfo) bool {
 	return d.HostTier(host) == 0
 }
@@ -1415,6 +1426,64 @@ func (d *rackAwareRR) Pick(q ExecutableQuery) NextHost {
 		return roundRobbin(int(nextStartOffset), d.hosts[0].get().allHosts(), d.hosts[1].get().allHosts())
 	}
 	return roundRobbin(int(nextStartOffset), d.hosts[0].get().allHosts(), d.hosts[1].get().allHosts(), d.hosts[2].get().allHosts())
+}
+
+// initialHostEligibility avoids assuming that an opaque policy accepts every
+// connected host. Such policies retain waiting for all initial attempts.
+func initialHostEligibility(policy HostSelectionPolicy, keyspace string) func(*HostInfo) bool {
+	switch policy := policy.(type) {
+	case *roundRobinHostPolicy:
+		return func(*HostInfo) bool { return true }
+	case *dcAwareRR:
+		return policy.canUseHost
+	case *rackAwareRR:
+		return policy.canUseHost
+	case *tokenAwareHostPolicy:
+		fallback := initialHostEligibility(policy.fallback, keyspace)
+		if fallback == nil || !policy.nonLocalReplicasFallback {
+			return fallback
+		}
+		// This predicate belongs to one startup waiter. Metadata snapshots
+		// are immutable, so rebuild membership only when the snapshot changes.
+		var previous *clusterMeta
+		var replicas map[UUID]struct{}
+		return func(host *HostInfo) bool {
+			if fallback(host) {
+				return true
+			}
+			meta := policy.getMetadataReadOnly()
+			if meta != previous {
+				previous = meta
+				replicas = initialReplicaHosts(meta, keyspace)
+			}
+			_, eligible := replicas[host.hostUUID()]
+			return eligible
+		}
+	}
+	return nil
+}
+
+// initialReplicaHosts follows token-aware routing for the configured keyspace.
+// The nonlocal fallback option permits replicas, not arbitrary remote hosts.
+func initialReplicaHosts(meta *clusterMeta, keyspace string) map[UUID]struct{} {
+	if meta == nil || meta.tokenRing == nil {
+		return nil
+	}
+	hosts := make(map[UUID]struct{})
+	if replicas, known := meta.replicas[keyspace]; known {
+		for _, replicaSet := range replicas {
+			for _, replica := range replicaSet.hosts {
+				hosts[replica.hostUUID()] = struct{}{}
+			}
+		}
+		return hosts
+	}
+	// Without a replica map, Pick falls back to the token owner. A known
+	// empty replica map instead uses the ordinary host-policy fallback.
+	for _, owner := range meta.tokenRing.tokens {
+		hosts[owner.host.hostUUID()] = struct{}{}
+	}
+	return hosts
 }
 
 // ReadyPolicy defines a policy for when a HostSelectionPolicy can be used. After
@@ -1487,6 +1556,36 @@ func (e *SimpleConvictionPolicy) Reset(host *HostInfo) {}
 type ReconnectionPolicy interface {
 	GetInterval(currentRetry int) time.Duration
 	GetMaxRetries() int
+}
+
+// BoundedInitialReconnectionPolicy adds a startup wait limit to a reconnection
+// policy. Use it as ClusterConfig.InitialReconnectionPolicy.
+//
+// Initial host pools use the embedded policy for connection attempts. Session
+// creation waits for all initial host attempts until MaxWaitTime elapses, then
+// returns once at least one host is usable. If no host is usable yet, it keeps
+// waiting for an initial attempt to succeed or all attempts to finish.
+// Other hosts continue connecting in the background after session creation.
+//
+// A zero MaxWaitTime returns as soon as a host is usable. To wait for every
+// initial host attempt without a limit, use a plain ReconnectionPolicy instead.
+// Bounded waiting supports built-in round-robin, DC-aware, rack-aware and
+// token-aware policies with these fallbacks. Other host policies retain waiting for all initial
+// attempts. An explicit ReadyPolicy still controls readiness.
+type BoundedInitialReconnectionPolicy struct {
+	ReconnectionPolicy
+	MaxWaitTime time.Duration
+}
+
+func (p *BoundedInitialReconnectionPolicy) GetMaxWaitTime() time.Duration {
+	return p.MaxWaitTime
+}
+
+func (p *BoundedInitialReconnectionPolicy) GetMaxRetries() int {
+	if p.ReconnectionPolicy == nil {
+		return 0
+	}
+	return p.ReconnectionPolicy.GetMaxRetries()
 }
 
 // NoReconnectionPolicy is a policy to have no retry.

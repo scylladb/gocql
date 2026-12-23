@@ -116,7 +116,16 @@ type ClusterConfig struct {
 	ConvictionPolicy ConvictionPolicy
 	// Default reconnection policy to use for reconnecting before trying to mark host as down.
 	ReconnectionPolicy ReconnectionPolicy
-	// A reconnection policy to use for reconnecting when connecting to the cluster first time.
+	// InitialReconnectionPolicy governs protocol discovery, control-connection
+	// setup and initial host-pool connections. Subsequent pool refills use
+	// ReconnectionPolicy instead.
+	// If the policy implements GetMaxWaitTime() time.Duration, session creation
+	// waits that long for all initial host attempts, then returns once any host
+	// is usable. Without that method it waits for every initial host attempt.
+	// Bounded waiting supports built-in round-robin, DC-aware, rack-aware and
+	// token-aware policies with these fallbacks. Other host policies wait for every initial attempt.
+	// An explicit ReadyPolicy on HostSelectionPolicy controls readiness instead.
+	// Default: BoundedInitialReconnectionPolicy with one attempt and a one-second wait.
 	InitialReconnectionPolicy ReconnectionPolicy
 	WarningsHandlerBuilder    WarningHandlerBuilder
 	// SslOpts configures TLS use when HostDialer is not set.
@@ -464,14 +473,17 @@ func NewCluster(hosts ...string) *ClusterConfig {
 		ReconnectInterval:             60 * time.Second,
 		ConvictionPolicy:              &SimpleConvictionPolicy{},
 		ReconnectionPolicy:            &ConstantReconnectionPolicy{MaxRetries: 3, Interval: 1 * time.Second},
-		InitialReconnectionPolicy:     &NoReconnectionPolicy{},
-		SocketKeepalive:               15 * time.Second,
-		WriteCoalesceWaitTime:         200 * time.Microsecond,
-		MetadataSchemaRequestTimeout:  60 * time.Second,
-		DisableSkipMetadata:           true,
-		WarningsHandlerBuilder:        DefaultWarningHandlerBuilder,
-		Logger:                        logger,
-		DNSResolver:                   defaultDnsResolver,
+		InitialReconnectionPolicy: &BoundedInitialReconnectionPolicy{
+			ReconnectionPolicy: &NoReconnectionPolicy{},
+			MaxWaitTime:        time.Second,
+		},
+		SocketKeepalive:              15 * time.Second,
+		WriteCoalesceWaitTime:        200 * time.Microsecond,
+		MetadataSchemaRequestTimeout: 60 * time.Second,
+		DisableSkipMetadata:          true,
+		WarningsHandlerBuilder:       DefaultWarningHandlerBuilder,
+		Logger:                       logger,
+		DNSResolver:                  defaultDnsResolver,
 		EventBusConfig: eventbus.EventBusConfig{
 			InputEventsQueueSize: 10240,
 		},
@@ -625,6 +637,9 @@ func (cfg *ClusterConfig) Validate() error {
 
 	if cfg.InitialReconnectionPolicy.GetMaxRetries() <= 0 {
 		return errors.New("InitialReconnectionPolicy.GetMaxRetries must return a positive number")
+	}
+	if policy, ok := cfg.InitialReconnectionPolicy.(interface{ GetMaxWaitTime() time.Duration }); ok && policy.GetMaxWaitTime() < 0 {
+		return errors.New("InitialReconnectionPolicy.GetMaxWaitTime must not be negative")
 	}
 
 	if cfg.ReconnectionPolicy == nil {

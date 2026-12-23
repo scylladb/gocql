@@ -32,6 +32,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"net"
 	"reflect"
 	"runtime"
 	"slices"
@@ -281,6 +282,498 @@ func TestAsyncSessionInit(t *testing.T) {
 	// make sure the session works
 	if err := db.Query("void").Exec(); err != nil {
 		t.Fatalf("unexpected error from void")
+	}
+}
+
+type startupBlockedDialer struct {
+	started        chan struct{}
+	release        chan struct{}
+	healthyRelease chan struct{}
+	once           sync.Once
+}
+
+func (d *startupBlockedDialer) DialHost(ctx context.Context, host *HostInfo) (*DialedHost, error) {
+	if host.ConnectAddress().String() == "127.0.0.1" && d.healthyRelease != nil {
+		select {
+		case <-d.healthyRelease:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	if host.ConnectAddress().String() == "127.0.0.2" {
+		d.once.Do(func() { close(d.started) })
+		select {
+		case <-d.release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", host.ConnectAddressAndPort())
+	if err != nil {
+		return nil, err
+	}
+	return &DialedHost{Conn: conn}, nil
+}
+
+type startupReadyPolicy struct {
+	HostSelectionPolicy
+	up    chan struct{}
+	count atomic.Int32
+}
+
+func (p *startupReadyPolicy) HostUp(host *HostInfo) {
+	p.HostSelectionPolicy.HostUp(host)
+	p.count.Add(1)
+	p.up <- struct{}{}
+}
+
+func (p *startupReadyPolicy) Ready() bool { return p.count.Load() >= 2 }
+
+type startupPolicyWrapper struct{ HostSelectionPolicy }
+
+func TestInitialConnectionFinalizesReplicasBeforeReadiness(t *testing.T) {
+	cfg := NewCluster("127.0.0.1")
+	cfg.Keyspace = "ks"
+	cfg.InitialReconnectionPolicy = &BoundedInitialReconnectionPolicy{ReconnectionPolicy: &NoReconnectionPolicy{}}
+	cfg.PoolConfig.HostSelectionPolicy = TokenAwareHostPolicy(DCAwareRoundRobinPolicy("local", HostPolicyOptionDisableDCFailover), NonLocalReplicasFallback())
+	s, err := newSessionCommon(*cfg)
+	require.NoError(t, err)
+	t.Cleanup(s.Close)
+	remote := newUndialedHostPool(t, s, "127.0.0.1")
+	remote.host.dataCenter, remote.host.tokens = "remote", []string{"10"}
+	remote.connPicker = &defaultConnPicker{size: 1, conns: []*Conn{nil}}
+	local := newUndialedHostPool(t, s, "127.0.0.2")
+	local.host.dataCenter, local.host.tokens = "local", []string{"20"}
+	s.pool.hostConnPools[remote.host.hostUUID()] = remote
+	s.pool.hostConnPools[local.host.hostUUID()] = local
+	policy := s.policy.(*tokenAwareHostPolicy)
+	completed := make(chan struct{}, 1)
+	completed <- struct{}{}
+	metadataFirst := make(chan bool, 1)
+	var lookups atomic.Int32
+	policy.getKeyspaceMetadata = func(string) (*KeyspaceMetadata, error) {
+		// Partitioner setup and AddHosts see a transient schema failure.
+		if lookups.Add(1) <= 2 {
+			return nil, errors.New("temporary schema failure")
+		}
+		metadataFirst <- len(completed) == 1
+		return &KeyspaceMetadata{Name: "ks", StrategyClass: "NetworkTopologyStrategy", StrategyOptions: map[string]any{"local": 1}}, nil
+	}
+	policy.SetPartitioner("OrderedPartitioner")
+	policy.AddHosts([]*HostInfo{remote.host, local.host})
+	require.Equal(t, int32(2), lookups.Load())
+	s.handleNodeConnected(remote.host)
+	eligible := initialHostEligibility(policy, "ks")
+	require.True(t, eligible(remote.host))
+	// Leave only the initial completion available to the readiness loop.
+	select {
+	case <-s.hostUpCh:
+	default:
+		t.Fatal("initial host-up notification missing")
+	}
+	done := make(chan error, 1)
+	go func() { done <- s.waitForInitialConnections(completed) }()
+	select {
+	case beforeReadiness := <-metadataFirst:
+		require.True(t, beforeReadiness, "readiness consumed completion before replica finalization")
+	case <-time.After(time.Second):
+		t.Fatal("replica finalization did not run before local recovery")
+	}
+	local.mu.Lock()
+	local.connPicker = &defaultConnPicker{size: 1, conns: []*Conn{nil}}
+	local.mu.Unlock()
+	s.handleNodeConnected(local.host)
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("startup did not observe the local replica")
+	}
+	require.Equal(t, int32(3), lookups.Load())
+	require.False(t, eligible(remote.host), "cached membership survived a metadata replacement")
+	query := s.Query("void").RoutingKey([]byte("05"))
+	for next := policy.Pick(query); ; {
+		selected := next()
+		require.NotNil(t, selected, "no usable route after readiness")
+		if pool, ok := s.pool.getPool(selected.Info()); ok && pool.Size() > 0 {
+			require.Same(t, local.host, selected.Info())
+			break
+		}
+	}
+}
+
+func TestInitialReplicaEligibilityTracksMetadata(t *testing.T) {
+	policy := TokenAwareHostPolicy(DCAwareRoundRobinPolicy("local", HostPolicyOptionDisableDCFailover), NonLocalReplicasFallback()).(*tokenAwareHostPolicy)
+	remote := &HostInfo{hostId: UUID{1}, dataCenter: "remote"}
+	eligible := initialHostEligibility(policy, "ks")
+	ring := &tokenRing{tokens: []hostToken{{host: remote}}}
+	for _, tc := range []struct {
+		name string
+		meta *clusterMeta
+		want bool
+	}{
+		{name: "unavailable"},
+		{name: "replica", meta: &clusterMeta{tokenRing: ring, replicas: map[string]tokenRingReplicas{"ks": {{hosts: []*HostInfo{remote}}}}}, want: true},
+		{name: "known empty", meta: &clusterMeta{tokenRing: ring, replicas: map[string]tokenRingReplicas{"ks": {}}}},
+		{name: "unknown", meta: &clusterMeta{tokenRing: ring}, want: true},
+		{name: "reset"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			policy.metadata.Store(tc.meta)
+			require.Equal(t, tc.want, eligible(remote))
+			require.Equal(t, tc.want, eligible(remote))
+		})
+	}
+}
+
+func TestInitialConnectionReadinessAfterClose(t *testing.T) {
+	cfg := NewCluster("127.0.0.1")
+	cfg.Keyspace = "ks"
+	s, err := newSessionCommon(*cfg)
+	require.NoError(t, err)
+	s.Close()
+	completed := make(chan struct{})
+	t.Cleanup(func() { close(completed) })
+	done := make(chan error, 1)
+	go func() { done <- s.waitForInitialConnections(completed) }()
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(time.Second):
+		t.Fatal("initial readiness did not observe session cancellation")
+	}
+}
+
+func TestInitialConnectionReadinessPolicyError(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		localDC   string
+		connected bool
+	}{
+		{name: "local hosts unavailable", localDC: "local", connected: true},
+		{name: "missing DC", localDC: "missing", connected: true},
+		{name: "no connections", localDC: "missing"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := NewCluster("127.0.0.1")
+			cfg.PoolConfig.HostSelectionPolicy = DCAwareRoundRobinPolicy(tc.localDC, HostPolicyOptionDisableDCFailover)
+			s, err := newSessionCommon(*cfg)
+			require.NoError(t, err)
+			t.Cleanup(s.Close)
+			remote := newUndialedHostPool(t, s, "127.0.0.1")
+			remote.host.dataCenter = "remote"
+			if tc.connected {
+				remote.connPicker = &defaultConnPicker{size: 1, conns: []*Conn{nil}}
+			}
+			s.pool.hostConnPools[remote.host.hostUUID()] = remote
+			local := newUndialedHostPool(t, s, "127.0.0.2")
+			local.host.dataCenter = "local"
+			s.hostSource.hosts = map[string]*HostInfo{
+				remote.host.hostUUID().String(): remote.host,
+				local.host.hostUUID().String():  local.host,
+			}
+			if tc.connected {
+				s.handleNodeConnected(remote.host)
+			}
+			completed := make(chan struct{})
+			close(completed)
+			err = s.waitForInitialConnections(completed)
+			if tc.localDC == "missing" && tc.connected {
+				require.EqualError(t, err, "gocql: unable to create session: gocql: datacenter missing in the policy was not found in the topology - probable DC aware policy misconfiguration")
+			} else {
+				require.ErrorIs(t, err, ErrNoConnectionsStarted)
+			}
+		})
+	}
+}
+
+// TestInitialConnectionReadiness exercises the grace-expiry schedule directly:
+// another host is still connecting while a previously usable pool disappears or
+// only a pool excluded by the host policy is connected.
+func TestInitialConnectionReadiness(t *testing.T) {
+	nonlocalReplicaPolicy := func() HostSelectionPolicy {
+		return TokenAwareHostPolicy(DCAwareRoundRobinPolicy("local", HostPolicyOptionDisableDCFailover), NonLocalReplicasFallback())
+	}
+	for _, tc := range []struct {
+		name        string
+		policy      func() HostSelectionPolicy
+		remoteDC    string
+		remoteRack  string
+		drop        bool
+		allowRemote bool
+		waitForAll  bool
+		replicaMap  string
+	}{
+		{name: "connection disappears", policy: RoundRobinHostPolicy, drop: true},
+		{name: "DC failover disabled", policy: func() HostSelectionPolicy { return DCAwareRoundRobinPolicy("local", HostPolicyOptionDisableDCFailover) }, remoteDC: "remote"},
+		{name: "token aware DC failover disabled", policy: func() HostSelectionPolicy {
+			return TokenAwareHostPolicy(DCAwareRoundRobinPolicy("local", HostPolicyOptionDisableDCFailover))
+		}, remoteDC: "remote"},
+		{name: "rack policy DC failover disabled", policy: func() HostSelectionPolicy {
+			return RackAwareRoundRobinPolicy("local", "rack", HostPolicyOptionDisableDCFailover)
+		}, remoteDC: "remote"},
+		{name: "token aware nonlocal replicas", policy: nonlocalReplicaPolicy, remoteDC: "remote", allowRemote: true, replicaMap: "remote"},
+		{name: "token aware nonreplica remote", policy: nonlocalReplicaPolicy, remoteDC: "remote", replicaMap: "local"},
+		{name: "token aware known empty replicas", policy: nonlocalReplicaPolicy, remoteDC: "remote", replicaMap: "empty"},
+		{name: "token aware unknown replicas", policy: nonlocalReplicaPolicy, remoteDC: "remote", allowRemote: true, replicaMap: "unknown"},
+		{name: "token aware unavailable metadata", policy: nonlocalReplicaPolicy, remoteDC: "remote", replicaMap: "unavailable"},
+		{name: "public interface wrapper", policy: func() HostSelectionPolicy {
+			return &startupPolicyWrapper{DCAwareRoundRobinPolicy("local", HostPolicyOptionDisableDCFailover)}
+		}, remoteDC: "remote", waitForAll: true},
+		{name: "token aware public fallback wrapper", policy: func() HostSelectionPolicy {
+			return TokenAwareHostPolicy(&startupPolicyWrapper{DCAwareRoundRobinPolicy("local", HostPolicyOptionDisableDCFailover)})
+		}, remoteDC: "remote", waitForAll: true},
+		{name: "DC failover enabled", policy: func() HostSelectionPolicy { return DCAwareRoundRobinPolicy("local") }, remoteDC: "remote", allowRemote: true},
+		{name: "same DC other rack", policy: func() HostSelectionPolicy {
+			return RackAwareRoundRobinPolicy("local", "rack", HostPolicyOptionDisableDCFailover)
+		}, remoteDC: "local", remoteRack: "other", allowRemote: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := NewCluster("127.0.0.1")
+			cfg.Keyspace = "ks"
+			cfg.disableControlConn = true
+			cfg.InitialReconnectionPolicy = &BoundedInitialReconnectionPolicy{ReconnectionPolicy: &NoReconnectionPolicy{}, MaxWaitTime: 40 * time.Millisecond}
+			s, err := newSessionCommon(*cfg)
+			require.NoError(t, err)
+			t.Cleanup(s.Close)
+			s.policy = tc.policy()
+			remote := newUndialedHostPool(t, s, "127.0.0.1")
+			remote.host.dataCenter = tc.remoteDC
+			remote.host.rack = tc.remoteRack
+			picker := newDefaultConnPicker(1)
+			picker.conns = []*Conn{nil}
+			remote.connPicker = picker
+			local := newUndialedHostPool(t, s, "127.0.0.2")
+			local.host.dataCenter, local.host.rack = "local", "rack"
+			s.pool.hostConnPools[remote.host.hostUUID()] = remote
+			s.pool.hostConnPools[local.host.hostUUID()] = local
+			s.handleNodeConnected(remote.host)
+			if tc.replicaMap != "" && tc.replicaMap != "unavailable" {
+				meta := &clusterMeta{
+					tokenRing: &tokenRing{partitioner: murmur3Partitioner{}, tokens: []hostToken{{token: int64Token(0), host: remote.host}}},
+					replicas:  make(map[string]tokenRingReplicas),
+				}
+				switch tc.replicaMap {
+				case "remote":
+					meta.replicas["ks"] = tokenRingReplicas{{token: int64Token(0), hosts: []*HostInfo{local.host, remote.host}}}
+				case "local":
+					meta.replicas["ks"] = tokenRingReplicas{{token: int64Token(0), hosts: []*HostInfo{local.host}}}
+				case "empty":
+					meta.replicas["ks"] = tokenRingReplicas{}
+				}
+				s.policy.(*tokenAwareHostPolicy).metadata.Store(meta)
+			}
+			if tc.replicaMap != "" {
+				// The startup expectation must agree with the real query plan
+				// for a routed query in the configured keyspace.
+				query := s.Query("void").RoutingKey([]byte{1})
+				var usable *HostInfo
+				for next := s.policy.Pick(query); ; {
+					selected := next()
+					if selected == nil {
+						break
+					}
+					if pool, ok := s.pool.getPool(selected.Info()); ok && pool.Size() > 0 {
+						usable = selected.Info()
+						break
+					}
+				}
+				require.Equal(t, tc.allowRemote, usable != nil)
+				if usable != nil {
+					require.Same(t, remote.host, usable)
+				}
+			}
+			// Drop the old connection before the grace period starts so the
+			// regression is independent of test-goroutine scheduling.
+			if tc.drop {
+				picker.Close()
+			}
+			// Negative cases receive one completion before recovery, so the
+			// waiter has started its grace timer before the observation.
+			completed := make(chan struct{})
+			if tc.allowRemote {
+				completed = make(chan struct{}, 1)
+				completed <- struct{}{}
+			}
+			done := make(chan error, 1)
+			go func() { done <- s.waitForInitialConnections(completed) }()
+			if tc.allowRemote {
+				select {
+				case err := <-done:
+					require.NoError(t, err)
+				case <-time.After(time.Second):
+					t.Fatal("startup ignored an eligible connected host")
+				}
+				return
+			}
+			select {
+			case completed <- struct{}{}:
+			case err := <-done:
+				t.Fatalf("startup returned without observing initial completion: %v", err)
+			case <-time.After(time.Second):
+				t.Fatal("startup did not observe the initial completion")
+			}
+			select {
+			case err := <-done:
+				t.Fatalf("startup returned without a usable host: %v", err)
+			case <-time.After(100 * time.Millisecond):
+			}
+			local.mu.Lock()
+			local.connPicker = &defaultConnPicker{size: 1, conns: []*Conn{nil}}
+			local.mu.Unlock()
+			s.handleNodeConnected(local.host)
+			if tc.waitForAll {
+				select {
+				case err := <-done:
+					t.Fatalf("opaque policy returned before all attempts finished: %v", err)
+				case <-time.After(20 * time.Millisecond):
+				}
+				close(completed)
+			}
+			select {
+			case err := <-done:
+				require.NoError(t, err)
+			case <-time.After(time.Second):
+				t.Fatal("startup did not observe the recovered usable host")
+			}
+		})
+	}
+}
+
+func TestSessionInitWaitsForUsableHost(t *testing.T) {
+	srv := NewTestServerWithAddress("127.0.0.1:0", t, defaultProto, context.Background())
+	t.Cleanup(srv.Stop)
+	dialer := &startupBlockedDialer{started: make(chan struct{}), release: make(chan struct{}), healthyRelease: make(chan struct{})}
+	cfg := testCluster(defaultProto, "127.0.0.1", "127.0.0.2")
+	cfg.Port = srv.port()
+	cfg.HostDialer = dialer
+	cfg.NumConns = 1
+	cfg.InitialReconnectionPolicy = &BoundedInitialReconnectionPolicy{ReconnectionPolicy: &NoReconnectionPolicy{}, MaxWaitTime: 20 * time.Millisecond}
+	session, err := cfg.CreateSessionNonBlocking()
+	require.NoError(t, err)
+	t.Cleanup(session.Close)
+	finished := make(chan error, 1)
+	go func() { finished <- session.WaitUntilReady() }()
+	select {
+	case err := <-finished:
+		t.Fatalf("initialization returned without a usable host: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(dialer.healthyRelease)
+	select {
+	case err := <-finished:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("initialization did not return after a host became usable")
+	}
+	require.NoError(t, session.Query("void").Exec())
+}
+
+type startupRetryDialer struct {
+	attempts atomic.Int32
+}
+
+func (d *startupRetryDialer) DialHost(ctx context.Context, host *HostInfo) (*DialedHost, error) {
+	if d.attempts.Add(1) == 1 {
+		return nil, errors.New("first initial connection failed")
+	}
+	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", host.ConnectAddressAndPort())
+	if err != nil {
+		return nil, err
+	}
+	return &DialedHost{Conn: conn}, nil
+}
+
+func TestSessionInitUsesInitialReconnectionPolicy(t *testing.T) {
+	srv := NewTestServer(t, defaultProto, context.Background())
+	t.Cleanup(srv.Stop)
+	dialer := &startupRetryDialer{}
+	cfg := testCluster(defaultProto, srv.Address)
+	cfg.NumConns = 1
+	cfg.HostDialer = dialer
+	cfg.InitialReconnectionPolicy = &ConstantReconnectionPolicy{MaxRetries: 2}
+	cfg.ReconnectionPolicy = &NoReconnectionPolicy{}
+	session, err := cfg.CreateSession()
+	require.NoError(t, err)
+	t.Cleanup(session.Close)
+	if got := dialer.attempts.Load(); got != 2 {
+		t.Fatalf("initial pool made %d attempts, want 2", got)
+	}
+	require.NoError(t, session.Query("void").Exec())
+}
+
+func TestSessionInitWithBlockedHost(t *testing.T) {
+	for _, name := range []string{"default", "round-robin", "token-aware", "single-host", "two-hosts", "wait-all"} {
+		t.Run(name, func(t *testing.T) {
+			servers := newTestServersSharedPort(t, context.Background(), newTestServerOpts{protocol: defaultProto}, "127.0.0.1", "127.0.0.2")
+			srv := servers[0]
+			dialer := &startupBlockedDialer{started: make(chan struct{}), release: make(chan struct{})}
+			cfg := testCluster(defaultProto, "127.0.0.1", "127.0.0.2")
+			cfg.Port = srv.port()
+			cfg.NumConns = 1
+			cfg.HostDialer = dialer
+			cfg.ReconnectionPolicy = &ConstantReconnectionPolicy{MaxRetries: 1}
+			if name == "wait-all" {
+				cfg.InitialReconnectionPolicy = &NoReconnectionPolicy{}
+			}
+			var ready *startupReadyPolicy
+			switch name {
+			case "default":
+				cfg.PoolConfig.HostSelectionPolicy = nil
+			case "token-aware":
+				cfg.PoolConfig.HostSelectionPolicy = TokenAwareHostPolicy(RoundRobinHostPolicy())
+			case "single-host":
+				cfg.PoolConfig.HostSelectionPolicy = SingleHostReadyPolicy(RoundRobinHostPolicy())
+			case "two-hosts":
+				ready = &startupReadyPolicy{HostSelectionPolicy: RoundRobinHostPolicy(), up: make(chan struct{}, 2)}
+				cfg.PoolConfig.HostSelectionPolicy = ready
+			}
+			started := time.Now()
+			session, err := cfg.CreateSessionNonBlocking()
+			require.NoError(t, err)
+			t.Cleanup(session.Close)
+			unblock := sync.OnceFunc(func() { close(dialer.release) })
+			t.Cleanup(unblock)
+			finished := make(chan error, 1)
+			go func() { finished <- session.WaitUntilReady() }()
+			select {
+			case <-dialer.started:
+			case <-time.After(5 * time.Second):
+				t.Fatal("second host did not start connecting")
+			}
+			if name == "wait-all" {
+				require.NoError(t, waitForPoolSize(session, 1, 5*time.Second))
+				select {
+				case <-finished:
+					t.Fatal("plain initial policy stopped waiting for all hosts")
+				case <-time.After(20 * time.Millisecond):
+				}
+				unblock()
+			}
+			if ready != nil {
+				select {
+				case <-ready.up:
+				case <-time.After(5 * time.Second):
+					t.Fatal("first host did not connect")
+				}
+				require.ErrorIs(t, session.Ready(), ErrSessionNotReady)
+				unblock()
+			}
+			select {
+			case err := <-finished:
+				require.NoError(t, err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("initialization waited for a blocked host")
+			}
+			if name == "default" || name == "round-robin" || name == "token-aware" {
+				if elapsed := time.Since(started); elapsed < time.Second {
+					t.Fatalf("returned before default initial wait: %v", elapsed)
+				}
+			}
+			require.NoError(t, session.Query("void").Exec())
+			unblock()
+			require.NoError(t, waitForPoolSize(session, 2, 5*time.Second))
+		})
 	}
 }
 

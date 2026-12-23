@@ -27,6 +27,12 @@ func TestValidateRejects(t *testing.T) {
 			c.AuthProvider = func(*HostInfo) (Authenticator, error) { return nil, nil }
 		}, "both Authenticator and AuthProvider"},
 		{"NilInitialReconnectionPolicy", func(c *ClusterConfig) { c.InitialReconnectionPolicy = nil }, "InitialReconnectionPolicy is nil"},
+		{"NegativeInitialWait", func(c *ClusterConfig) {
+			c.InitialReconnectionPolicy = &BoundedInitialReconnectionPolicy{ReconnectionPolicy: &NoReconnectionPolicy{}, MaxWaitTime: -time.Second}
+		}, "InitialReconnectionPolicy.GetMaxWaitTime"},
+		{"MissingInitialAttemptsPolicy", func(c *ClusterConfig) {
+			c.InitialReconnectionPolicy = &BoundedInitialReconnectionPolicy{}
+		}, "InitialReconnectionPolicy.GetMaxRetries"},
 		{"InitialReconnectionPolicyNoRetries", func(c *ClusterConfig) {
 			c.InitialReconnectionPolicy = &ConstantReconnectionPolicy{MaxRetries: 0}
 		}, "InitialReconnectionPolicy.GetMaxRetries"},

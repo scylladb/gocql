@@ -77,6 +77,7 @@ type Session struct {
 	pool                 *policyConnPool
 	ringRefresher        *debounce.RefreshDebouncer
 	readyCh              chan struct{}
+	hostUpCh             chan struct{}
 	executor             *queryExecutor
 	cancel               context.CancelFunc
 	schemaEvents         *eventDebouncer
@@ -157,6 +158,7 @@ func newSessionCommon(cfg ClusterConfig) (*Session, error) {
 		logger:            cfg.logger(),
 		addressTranslator: cfg.AddressTranslator,
 		readyCh:           make(chan struct{}, 1),
+		hostUpCh:          make(chan struct{}, 1),
 	}
 
 	if cfg.ClientRoutesConfig != nil {
@@ -462,7 +464,7 @@ func (s *Session) init() error {
 
 		atomic.AddInt64(&left, 1)
 		go func() {
-			s.pool.addHost(host)
+			s.pool.addHostWithPolicy(host, s.cfg.InitialReconnectionPolicy, true)
 			connectedCh <- struct{}{}
 
 			// if there are no hosts left, then close the hostCh to unblock the loop
@@ -499,13 +501,8 @@ func (s *Session) init() error {
 		}
 	}
 
-	readyPolicy, _ := s.policy.(ReadyPolicy)
-	// now loop over connectedCh until it's closed (meaning we've connected to all)
-	// or until the policy says we're ready
-	for range connectedCh {
-		if readyPolicy != nil && readyPolicy.Ready() {
-			break
-		}
+	if err := s.waitForInitialConnections(connectedCh); err != nil {
+		return err
 	}
 
 	// TODO(zariel): we probably dont need this any more as we verify that we
@@ -519,9 +516,9 @@ func (s *Session) init() error {
 		return ErrNoConnectionsStarted
 	}
 
-	// Invoke KeyspaceChanged to let the policy cache the session keyspace
-	// parameters. This is used by tokenAwareHostPolicy to discover replicas.
-	if !s.cfg.disableControlConn && s.cfg.Keyspace != "" {
+	// Notify other policies after connection setup. Token-aware metadata is
+	// finalized before the readiness check.
+	if _, tokenAware := s.policy.(*tokenAwareHostPolicy); !tokenAware && !s.cfg.disableControlConn && s.cfg.Keyspace != "" {
 		s.policy.KeyspaceChanged(KeyspaceUpdateEvent{Keyspace: s.cfg.Keyspace})
 	}
 
@@ -534,6 +531,70 @@ func (s *Session) init() error {
 	s.sessionStateMu.Unlock()
 
 	return nil
+}
+
+// hasUsableInitialConnection checks current pools without consuming a query plan.
+// A query plan can be unbounded or reserve a host until its result is reported.
+func (s *Session) hasUsableInitialConnection(eligible func(*HostInfo) bool) bool {
+	usable := false
+	s.pool.iteratePool(func(info HostPoolInfo) bool {
+		host := info.(*hostConnPool).host
+		usable = host.IsUp() && !info.IsClosed() && info.GetConnectionCount() > 0 &&
+			eligible(host)
+		return !usable
+	})
+	return usable
+}
+
+func (s *Session) waitForInitialConnections(connectedCh <-chan struct{}) error {
+	// Finalize replica metadata before deciding which hosts are usable.
+	if _, tokenAware := s.policy.(*tokenAwareHostPolicy); tokenAware && !s.cfg.disableControlConn && s.cfg.Keyspace != "" {
+		s.policy.KeyspaceChanged(KeyspaceUpdateEvent{Keyspace: s.cfg.Keyspace})
+	}
+	return s.waitForInitialConnectionReadiness(connectedCh)
+}
+
+func (s *Session) waitForInitialConnectionReadiness(connectedCh <-chan struct{}) error {
+	readyPolicy, _ := s.policy.(ReadyPolicy)
+	eligible := initialHostEligibility(s.policy, s.cfg.Keyspace)
+	var waitCh <-chan time.Time
+	waitExpired := false
+	bounded := false
+	if policy, ok := s.cfg.InitialReconnectionPolicy.(interface{ GetMaxWaitTime() time.Duration }); ok && readyPolicy == nil && eligible != nil {
+		bounded = true
+		if wait := policy.GetMaxWaitTime(); wait > 0 {
+			timer := time.NewTimer(wait)
+			defer timer.Stop()
+			waitCh = timer.C
+		} else {
+			waitExpired = true
+		}
+	}
+	for {
+		select {
+		case _, ok := <-connectedCh:
+			if !ok {
+				if bounded && !s.hasUsableInitialConnection(eligible) {
+					if s.pool.Size() > 0 {
+						if err := s.policy.IsOperational(s); err != nil {
+							return fmt.Errorf("gocql: unable to create session: %v", err)
+						}
+					}
+					return ErrNoConnectionsStarted
+				}
+				return nil
+			}
+		case <-s.hostUpCh:
+		case <-waitCh:
+			waitExpired = true
+			waitCh = nil
+		case <-s.ctx.Done():
+			return s.ctx.Err()
+		}
+		if (readyPolicy != nil && readyPolicy.Ready()) || (readyPolicy == nil && waitExpired && s.hasUsableInitialConnection(eligible)) {
+			return nil
+		}
+	}
 }
 
 // AwaitSchemaAgreement will wait until schema versions across all nodes in the

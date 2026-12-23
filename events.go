@@ -270,6 +270,10 @@ func (s *Session) handleNodeConnected(host *HostInfo) {
 
 	if !s.cfg.filterHost(host) {
 		s.policy.HostUp(host)
+		select {
+		case s.hostUpCh <- struct{}{}:
+		default:
+		}
 	}
 }
 

@@ -41,6 +41,7 @@ It also provides support for shard aware ports, a faster way to connect to all s
   - [5.2 Client routes (PrivateLink)](#52-client-routes-privatelink)
   - [5.3 Iterator](#53-iterator)
   - [5.4 Compression](#54-compression)
+  - [5.5 Session startup](#55-session-startup)
 - [6. Contributing](#6-contributing)
 
 ## 1. Sunsetting Model
@@ -359,6 +360,42 @@ The two modules are released with the same version from one workflow run. The ro
 repository tag for the nested module is
 prefixed with its directory (`lz4/v1.19.0`), while the version in a `go.mod` directive is
 `v1.19.0`.
+
+### 5.5 Session startup
+
+`InitialReconnectionPolicy` controls attempts during protocol discovery,
+control-connection setup and initial host-pool creation. `ReconnectionPolicy`
+controls later pool refills and reconnections.
+
+By default, initial connections get one attempt. After discovery, session creation
+waits up to one second for all hosts, then returns if at least one host is usable.
+Other hosts keep connecting in the background. If none is usable yet, startup
+keeps waiting until an initial attempt succeeds or all attempts finish.
+
+To configure initial retries and the wait independently of normal recovery:
+
+```go
+cluster.InitialReconnectionPolicy = &gocql.BoundedInitialReconnectionPolicy{
+    ReconnectionPolicy: &gocql.ConstantReconnectionPolicy{
+        MaxRetries: 2,
+        Interval:   100 * time.Millisecond,
+    },
+    MaxWaitTime: 2 * time.Second,
+}
+```
+
+Set `MaxWaitTime` to zero to return after the first usable host. Use a plain
+reconnection policy, such as `&gocql.NoReconnectionPolicy{}`, to wait for every
+initial host attempt. An explicit `ReadyPolicy` on the host selection policy
+takes precedence over this wait limit. Bounded waiting supports the built-in
+round-robin, datacenter-aware and rack-aware policies, and token-aware policies
+using these fallbacks. Other host policies keep waiting for every initial host
+attempt.
+
+`MaxWaitTime` is a grace period for initial host pools, not a deadline for the
+whole `CreateSession` call. `ConnectTimeout` limits protocol setup queries
+independently. It also limits TCP dialing when neither `Dialer` nor `HostDialer`
+is configured.
 
 ## 6. Contributing
 
