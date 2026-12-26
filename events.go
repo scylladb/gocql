@@ -167,6 +167,10 @@ func (s *Session) handleKeyspaceChange(keyspace, change string) {
 		s.metadataDescriber.RemoveTabletsWithKeyspace(keyspace)
 	}
 	s.policy.KeyspaceChanged(KeyspaceUpdateEvent{Keyspace: keyspace, Change: change})
+	select {
+	case s.hostUpCh <- struct{}{}:
+	default:
+	}
 }
 
 func (s *Session) handleTableChange(keyspace, table, change string) {
@@ -257,7 +261,11 @@ func (s *Session) handleNodeUp(eventIp net.IP, eventPort int) {
 
 func (s *Session) startPoolFill(host *HostInfo) {
 	// we let the pool call handleNodeConnected to change the host state
-	s.pool.addHost(host)
+	if s.initialized() {
+		s.pool.addHost(host)
+	} else {
+		s.pool.addHostWithPolicy(host, s.cfg.InitialReconnectionPolicy, true)
+	}
 	s.policy.AddHost(host)
 }
 

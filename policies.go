@@ -33,6 +33,7 @@ import (
 	"math"
 	"math/rand"
 	randv2 "math/rand/v2"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -1556,6 +1557,87 @@ func (e *SimpleConvictionPolicy) Reset(host *HostInfo) {}
 type ReconnectionPolicy interface {
 	GetInterval(currentRetry int) time.Duration
 	GetMaxRetries() int
+}
+
+// InitialHostPoolState describes one host accepted by HostFilter during startup.
+// The host set is fixed after discovery; hosts that have not connected are included.
+// After a pool replacement, Host reflects the current metadata for that host ID.
+type InitialHostPoolState struct {
+	Host HostInformation
+	// Connections counts accepted connections in an open pool on an up host.
+	// Excess shard connections are excluded.
+	Connections int
+	// TargetConnections is NumConns for ordinary pools and the shard count for
+	// shard-aware pools. Zero means no current pool target is known yet.
+	TargetConnections int
+}
+
+// InitialConnectionError reports an unmet PoolReadinessPolicy condition. Pools
+// contains the final observed counts; Errors contains pool connection failures
+// observed before startup stopped, including retries, losses and recovery
+// attempts, with host attribution.
+// Pending attempts have not failed yet and therefore have no error to include.
+// Use errors.As to inspect this error and errors.Is to inspect its causes.
+type InitialConnectionError struct {
+	Pools  []InitialHostPoolState
+	Errors []error
+}
+
+func (e *InitialConnectionError) Error() string {
+	var pools []string
+	for _, pool := range e.Pools {
+		state := fmt.Sprintf("%s (%s): %d/%d connections", pool.Host.HostID(), pool.Host.ConnectAddress(), pool.Connections, pool.TargetConnections)
+		if pool.TargetConnections == 0 {
+			state += " (target unknown)"
+		}
+		pools = append(pools, state)
+	}
+	message := "gocql: initial pool readiness condition not met; pools: " + strings.Join(pools, "; ")
+	if len(e.Errors) > 0 {
+		message += "; connection errors: " + errors.Join(e.Errors...).Error()
+	}
+	return message
+}
+
+func (e *InitialConnectionError) Unwrap() []error { return e.Errors }
+
+// PoolReadinessPolicy requires a custom pool condition before session creation
+// succeeds. Assign it to ClusterConfig.InitialReconnectionPolicy. It does not
+// change the default startup behavior unless explicitly selected.
+// With an opaque host-selection policy, implement ReadyPolicy to permit startup
+// on a subset of hosts; otherwise every initial host must have a live connection.
+type PoolReadinessPolicy struct {
+	ReconnectionPolicy
+	// Ready receives fresh pool counts in unspecified host order. It is called
+	// serially during startup, outside driver locks, and must not block. Use Host
+	// metadata to select the hosts relevant to the condition. Check that targets
+	// are positive before using connection percentages. The snapshot is not a
+	// guarantee that connections remain open after the callback returns.
+	Ready func([]InitialHostPoolState) bool
+	// Timeout must be positive. It starts after discovery/control setup, when
+	// waiting for host pools begins. Expiry fails session creation with an error
+	// of type *InitialConnectionError, even if some hosts are connected.
+	Timeout time.Duration
+}
+
+func (p *PoolReadinessPolicy) GetMaxRetries() int {
+	if p.ReconnectionPolicy == nil {
+		return 0
+	}
+	return p.ReconnectionPolicy.GetMaxRetries()
+}
+
+// GetPoolReadiness returns the startup pool condition. Custom reconnection
+// policies can implement this method and GetTimeout to supply the same behavior.
+func (p *PoolReadinessPolicy) GetPoolReadiness() func([]InitialHostPoolState) bool {
+	return p.Ready
+}
+
+func (p *PoolReadinessPolicy) GetTimeout() time.Duration { return p.Timeout }
+
+type initialPoolReadinessPolicy interface {
+	GetPoolReadiness() func([]InitialHostPoolState) bool
+	GetTimeout() time.Duration
 }
 
 // BoundedInitialReconnectionPolicy adds a startup wait limit to a reconnection
