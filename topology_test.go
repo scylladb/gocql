@@ -78,6 +78,36 @@ func TestPlacementStrategy_SimpleStrategy(t *testing.T) {
 	}
 }
 
+func TestPlacementStrategy_SimpleStrategyLargeRF(t *testing.T) {
+	t.Parallel()
+
+	host0 := &HostInfo{hostId: tUUID(0)}
+	host25 := &HostInfo{hostId: tUUID(25)}
+	host50 := &HostInfo{hostId: tUUID(50)}
+	host75 := &HostInfo{hostId: tUUID(75)}
+
+	tokens := []hostToken{
+		{intToken(0), host0},
+		{intToken(25), host25},
+		{intToken(50), host50},
+		{intToken(75), host75},
+	}
+
+	// An rf far larger than the ring must not panic when sizing replica slices;
+	// every token should simply be replicated to all distinct hosts.
+	strat := &simpleStrategy{rf: math.MaxInt}
+	tokenReplicas := strat.replicaMap(&tokenRing{hosts: []*HostInfo{host0, host25, host50, host75}, tokens: tokens})
+	if len(tokenReplicas) != len(tokens) {
+		t.Fatalf("expected replica map to have %d items but has %d", len(tokens), len(tokenReplicas))
+	}
+
+	for _, replicas := range tokenReplicas {
+		if len(replicas.hosts) != len(tokens) {
+			t.Errorf("expected %d replicas got %d for token=%v", len(tokens), len(replicas.hosts), replicas.token)
+		}
+	}
+}
+
 func TestPlacementStrategy_NetworkStrategy(t *testing.T) {
 	t.Parallel()
 
