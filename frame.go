@@ -1527,6 +1527,7 @@ type queryParams struct {
 	serialConsistency     Consistency
 	skipMeta              bool
 	defaultTimestamp      bool
+	explicitTimestamp     bool
 }
 
 func (q queryParams) String() string {
@@ -1654,14 +1655,7 @@ func (f *framer) writeQueryParams(opts *queryParams) error {
 	}
 
 	if opts.defaultTimestamp {
-		// timestamp in microseconds
-		var ts int64
-		if opts.defaultTimestampValue != 0 {
-			ts = opts.defaultTimestampValue
-		} else {
-			ts = time.Now().UnixNano() / 1000
-		}
-		f.writeLong(ts)
+		f.writeDefaultTimestamp(opts.defaultTimestampValue, opts.explicitTimestamp)
 	}
 
 	if opts.keyspace != "" {
@@ -1673,6 +1667,13 @@ func (f *framer) writeQueryParams(opts *queryParams) error {
 		f.writeInt(int32(*opts.nowInSeconds))
 	}
 	return nil
+}
+
+func (f *framer) writeDefaultTimestamp(timestamp int64, explicit bool) {
+	if !explicit {
+		timestamp = time.Now().UnixMicro()
+	}
+	f.writeLong(timestamp)
 }
 
 type writeQueryFrame struct {
@@ -1795,6 +1796,7 @@ type writeBatchFrame struct {
 	serialConsistency     Consistency
 	typ                   BatchType
 	defaultTimestamp      bool
+	explicitTimestamp     bool
 }
 
 func (w *writeBatchFrame) buildFrame(framer *framer, streamID int) error {
@@ -1893,13 +1895,7 @@ func (f *framer) writeBatchFrame(streamID int, w *writeBatchFrame, customPayload
 		}
 
 		if w.defaultTimestamp {
-			var ts int64
-			if w.defaultTimestampValue != 0 {
-				ts = w.defaultTimestampValue
-			} else {
-				ts = time.Now().UnixNano() / 1000
-			}
-			f.writeLong(ts)
+			f.writeDefaultTimestamp(w.defaultTimestampValue, w.explicitTimestamp)
 		}
 	}
 

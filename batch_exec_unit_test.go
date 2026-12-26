@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	frm "github.com/gocql/gocql/internal/frame"
 )
@@ -28,11 +29,11 @@ type receivedBatch struct {
 	cons          Consistency
 	serialCons    Consistency
 	hasSerialCons bool
+	timestamp     *int64
 }
 
 // readBatchRequest decodes a BATCH body written by framer.writeBatchFrame. It
-// only handles what these tests send: protocol v4, no custom payload, no
-// default timestamp.
+// only handles what these tests send: protocol v4, no custom payload.
 func readBatchRequest(f *framer) receivedBatch {
 	b := receivedBatch{typ: BatchType(f.readByte())}
 	n := int(f.readShort())
@@ -55,7 +56,17 @@ func readBatchRequest(f *framer) receivedBatch {
 	if b.hasSerialCons {
 		b.serialCons = f.readConsistency()
 	}
+	b.timestamp = readDefaultTimestamp(f, flags)
 	return b
+}
+
+func readDefaultTimestamp(f *framer, flags uint32) *int64 {
+	if flags&frm.FlagDefaultTimestamp == 0 {
+		return nil
+	}
+	ts := int64(binary.BigEndian.Uint64(f.buf))
+	f.buf = f.buf[8:]
+	return &ts
 }
 
 type testRowsCol struct {
@@ -161,6 +172,96 @@ var batchPrepared = map[string]testPrepared{
 }
 
 var testLWTSupported = map[string][]string{lwtAddMetadataMarkKey: {testLWTMask}}
+
+func TestQueryAndBatchWithTimestamp(t *testing.T) {
+	t.Parallel()
+
+	srv := newBatchTestServer(t, map[string]testPrepared{batchInsertInline: {id: batchInsertID}}, nil, nil)
+	cfg := testCluster(protoVersion4, srv.Address)
+	// Leave the timestamp as the only optional field after the EXECUTE flags.
+	cfg.PageSize = 0
+	cfg.SerialConsistency = 0
+	cfg.DefaultTimestamp = false
+	session, err := cfg.CreateSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(session.Close)
+
+	executed := make(chan *int64, 1)
+	srv.setExecuteHook(func(_ uint64, req *framer, stream int, resp *framer) bool {
+		req.readConsistency()
+		executed <- readDefaultTimestamp(req, uint32(req.readByte()))
+		writeVoidResult(resp, stream)
+		return true
+	})
+
+	for _, tc := range []struct {
+		name                string
+		value               int64
+		automatic, disabled bool
+	}{
+		{name: "epoch"},
+		{name: "before epoch", value: -1},
+		{name: "after epoch", value: 123456},
+		{name: "automatic", automatic: true},
+		{name: "disabled", disabled: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q := session.Query(batchInsertInline)
+			b := session.Batch(UnloggedBatch)
+			b.Query(batchInsertInline)
+			if tc.automatic {
+				q.DefaultTimestamp(true)
+				b.DefaultTimestamp(true)
+			} else {
+				q.WithTimestamp(tc.value)
+				b.WithTimestamp(tc.value)
+			}
+			if tc.disabled {
+				q.DefaultTimestamp(false)
+				b.DefaultTimestamp(false)
+			}
+			before := time.Now().UnixMicro()
+			check := func(op string, got *int64) {
+				t.Helper()
+				switch {
+				case tc.disabled:
+					if got != nil {
+						t.Errorf("%s sent timestamp %d when disabled", op, *got)
+					}
+				case got == nil:
+					t.Errorf("%s omitted timestamp", op)
+				case tc.automatic:
+					if *got < before || *got > time.Now().UnixMicro() {
+						t.Errorf("%s generated timestamp %d", op, *got)
+					}
+				case *got != tc.value:
+					t.Errorf("%s timestamp = %d, want %d", op, *got, tc.value)
+				}
+			}
+
+			if err := q.WithContext(t.Context()).Exec(); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case ts := <-executed:
+				check("EXECUTE", ts)
+			default:
+				t.Fatal("missing EXECUTE")
+			}
+
+			if err := b.Exec(); err != nil {
+				t.Fatal(err)
+			}
+			batches := srv.received()
+			if len(batches) == 0 {
+				t.Fatal("missing BATCH")
+			}
+			check("BATCH", batches[len(batches)-1].timestamp)
+		})
+	}
+}
 
 // A batch mixes inline statements, prepared statements with arguments and
 // bound statements; each must reach the server in its own form, with the
