@@ -785,6 +785,9 @@ func marshalList(info CollectionType, value any) ([]byte, error) {
 	case reflect.Map:
 		elem := t.Elem()
 		if elem.Kind() == reflect.Struct && elem.NumField() == 0 {
+			if rv.IsNil() {
+				return nil, nil
+			}
 			buf := &bytes.Buffer{}
 			if err := writeCollectionSize(rv.Len(), buf); err != nil {
 				return nil, err
