@@ -59,6 +59,7 @@ type policyConnPool struct {
 	keyspace      string
 	port          int
 	numConns      int
+	closed        bool
 	mu            sync.RWMutex
 }
 
@@ -230,6 +231,7 @@ func (p *policyConnPool) iteratePool(iter func(info HostPoolInfo) bool) {
 func (p *policyConnPool) Close() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.closed = true
 
 	// close the pools
 	for addr, pool := range p.hostConnPools {
@@ -239,8 +241,16 @@ func (p *policyConnPool) Close() {
 }
 
 func (p *policyConnPool) addHost(host *HostInfo) {
+	p.addHostWithPolicy(host, p.session.cfg.ReconnectionPolicy, false)
+}
+
+func (p *policyConnPool) addHostWithPolicy(host *HostInfo, policy ReconnectionPolicy, initial bool) {
 	hostID := host.hostUUID()
 	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return
+	}
 	pool, ok := p.hostConnPools[hostID]
 	if !ok {
 		pool = newHostConnPool(
@@ -254,7 +264,7 @@ func (p *policyConnPool) addHost(host *HostInfo) {
 	}
 	p.mu.Unlock()
 
-	pool.fill_debounce()
+	pool.debouncer.Debounce(func() { pool.fillWithPolicy(policy, initial) })
 }
 
 func (p *policyConnPool) removeHost(hostID UUID) {
@@ -426,6 +436,10 @@ func (pool *hostConnPool) Close() {
 
 // Fill the pool; the returned channel joins only the asynchronous refill worker.
 func (pool *hostConnPool) fill() (done <-chan struct{}) {
+	return pool.fillWithPolicy(pool.session.cfg.ReconnectionPolicy, false)
+}
+
+func (pool *hostConnPool) fillWithPolicy(policy ReconnectionPolicy, initial bool) (done <-chan struct{}) {
 	pool.mu.RLock()
 	// avoid filling a closed pool, or concurrent filling
 	if pool.closed || pool.filling {
@@ -465,8 +479,11 @@ func (pool *hostConnPool) fill() (done <-chan struct{}) {
 
 	// fill only the first connection synchronously
 	if startCount == 0 {
-		err := pool.connect()
-		pool.logConnectErr(err)
+		err := pool.connectWithPolicy(policy)
+		if initial {
+			pool.session.initialHostAttemptCompleted(pool.host)
+		}
+		pool.logConnectErr(err, initial)
 
 		if err != nil {
 			// probably unreachable host
@@ -474,7 +491,7 @@ func (pool *hostConnPool) fill() (done <-chan struct{}) {
 			return
 		}
 		// notify the session that this node is connected
-		go pool.notifyNodeConnected(true)
+		pool.notifyNodeConnected(true)
 
 		// filled one, let's reload it to see if it has changed
 		pool.mu.RLock()
@@ -486,7 +503,7 @@ func (pool *hostConnPool) fill() (done <-chan struct{}) {
 	finished := make(chan struct{})
 	go func() {
 		defer close(finished)
-		accepted, err := pool.connectMany(fillCount)
+		accepted, err := pool.connectManyWithPolicy(fillCount, policy, initial)
 
 		// mark the end of filling
 		pool.fillingStopped(err)
@@ -513,14 +530,15 @@ func (pool *hostConnPool) fill_debounce() {
 	pool.debouncer.Debounce(func() { pool.fill() })
 }
 
-func (pool *hostConnPool) logConnectErr(err error) {
+func (pool *hostConnPool) logConnectErr(err error, initial bool) {
 	if err != nil && !isHostFailure(err) {
 		return
 	}
 	if opErr, ok := err.(*net.OpError); ok && (opErr.Op == "dial" || opErr.Op == "read") {
 		// connection refused
-		// these are typical during a node outage so avoid log spam.
-		if debug.Enabled {
+		// Initial attempts can finish after the session becomes ready.
+		// Keep later recovery failures quiet during ordinary node outages.
+		if initial || !pool.session.initialized() || debug.Enabled {
 			pool.logger.Printf("unable to dial %q: %v\n", pool.host, err)
 		}
 	} else if err != nil {
@@ -563,6 +581,10 @@ func (pool *hostConnPool) fillingStopped(err error) {
 
 // connectMany creates new connections concurrent.
 func (pool *hostConnPool) connectMany(count int) (bool, error) {
+	return pool.connectManyWithPolicy(count, pool.session.cfg.ReconnectionPolicy, false)
+}
+
+func (pool *hostConnPool) connectManyWithPolicy(count int, policy ReconnectionPolicy, initial bool) (bool, error) {
 	if count == 0 {
 		return false, nil
 	}
@@ -576,8 +598,8 @@ func (pool *hostConnPool) connectMany(count int) (bool, error) {
 	for i := 0; i < count; i++ {
 		go func() {
 			defer wg.Done()
-			err := pool.connect()
-			pool.logConnectErr(err)
+			err := pool.connectWithPolicy(policy)
+			pool.logConnectErr(err, initial)
 			mu.Lock()
 			if err != nil {
 				connectErr = preferredPoolConnectError(connectErr, err)
@@ -595,6 +617,18 @@ func (pool *hostConnPool) connectMany(count int) (bool, error) {
 
 // create a new connection to the host and add it to the pool
 func (pool *hostConnPool) connect() (err error) {
+	return pool.connectWithPolicy(pool.session.cfg.ReconnectionPolicy)
+}
+
+func (pool *hostConnPool) connectWithPolicy(reconnectionPolicy ReconnectionPolicy) (err error) {
+	// Record every failed attempt, including failures before a successful retry.
+	// The deferred check also covers keyspace setup and pool admission errors.
+	recorded := false
+	defer func() {
+		if err != nil && !recorded {
+			pool.session.recordInitialPoolError(pool.host, err)
+		}
+	}()
 	pool.mu.Lock()
 	shardID, nrShards := pool.connPicker.NextShard()
 	pool.mu.Unlock()
@@ -603,12 +637,18 @@ func (pool *hostConnPool) connect() (err error) {
 	// be able to detect hosts that come up by trying to connect to downed ones.
 	// try to connect
 	var conn *Conn
-	reconnectionPolicy := pool.session.cfg.ReconnectionPolicy
-	for i := 0; i < reconnectionPolicy.GetMaxRetries(); i++ {
+	maxRetries := reconnectionPolicy.GetMaxRetries()
+	if maxRetries <= 0 {
+		return fmt.Errorf("no connection attempted, %T.GetMaxRetries returned %d", reconnectionPolicy, maxRetries)
+	}
+	for i := 0; i < maxRetries; i++ {
 		conn, err = pool.session.connectShard(pool.session.ctx, pool.host, pool, shardID, nrShards)
+		recorded = false
 		if err == nil {
 			break
 		}
+		pool.session.recordInitialPoolError(pool.host, err)
+		recorded = true
 		if opErr, isOpErr := err.(*net.OpError); isOpErr {
 			// if the error is not a temporary error (ex: network unreachable) don't
 			//  retry
@@ -616,18 +656,18 @@ func (pool *hostConnPool) connect() (err error) {
 				break
 			}
 		}
-		if debug.Enabled {
-			pool.logger.Printf("gocql: connection failed %q: %v, reconnecting with %T\n",
-				pool.host.ConnectAddress(), err, reconnectionPolicy)
+		if i+1 < maxRetries {
+			if debug.Enabled {
+				pool.logger.Printf("gocql: connection failed %q: %v, reconnecting with %T\n",
+					pool.host.ConnectAddress(), err, reconnectionPolicy)
+			}
+			time.Sleep(reconnectionPolicy.GetInterval(i))
 		}
-		time.Sleep(reconnectionPolicy.GetInterval(i))
 	}
 
 	if err != nil {
 		return err
 	}
-	// Validate rejects a non-positive limit, but a custom policy can still
-	// return one here, which leaves conn nil without an error.
 	if conn == nil {
 		return fmt.Errorf("gocql: no connection attempted, %T.GetMaxRetries is not positive",
 			reconnectionPolicy)
@@ -648,6 +688,10 @@ func (pool *hostConnPool) connect() (err error) {
 		conn.Close()
 		return errPoolClosed
 	}
+	if conn.Closed() {
+		pool.mu.Unlock()
+		return ErrConnectionClosed
+	}
 
 	// lazily initialize the connPicker when we know the required type
 	pool.initConnPicker(conn)
@@ -661,6 +705,7 @@ func (pool *hostConnPool) connect() (err error) {
 	}
 	pool.mu.Unlock()
 	conn.finalizeConnection()
+	pool.session.notifyInitialPoolProgress()
 
 	return nil
 }
@@ -701,6 +746,10 @@ func (pool *hostConnPool) HandleError(conn *Conn, err error, closed bool) {
 	}
 
 	pool.connPicker.Remove(conn)
+	if err != nil {
+		pool.session.recordInitialPoolError(pool.host, err)
+	}
+	pool.session.notifyInitialPoolProgress()
 	go pool.fill_debounce()
 }
 

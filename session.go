@@ -77,6 +77,12 @@ type Session struct {
 	pool                 *policyConnPool
 	ringRefresher        *debounce.RefreshDebouncer
 	readyCh              chan struct{}
+	hostUpCh             chan struct{}
+	initialHosts         []*HostInfo
+	initialErrorsMu      sync.Mutex
+	initialErrors        []error
+	initialHostAttempts  map[*HostInfo]struct{}
+	initialReadinessDone bool
 	executor             *queryExecutor
 	cancel               context.CancelFunc
 	schemaEvents         *eventDebouncer
@@ -157,6 +163,7 @@ func newSessionCommon(cfg ClusterConfig) (*Session, error) {
 		logger:            cfg.logger(),
 		addressTranslator: cfg.AddressTranslator,
 		readyCh:           make(chan struct{}, 1),
+		hostUpCh:          make(chan struct{}, 1),
 	}
 
 	if cfg.ClientRoutesConfig != nil {
@@ -295,7 +302,7 @@ func NewSession(cfg ClusterConfig) (*Session, error) {
 			return nil, ErrNoConnectionsStarted
 		} else {
 			// TODO(zariel): dont wrap this error in fmt.Errorf, return a typed error
-			return nil, fmt.Errorf("gocql: unable to create session: %v", err)
+			return nil, fmt.Errorf("gocql: unable to create session: %w", err)
 		}
 	}
 
@@ -314,7 +321,7 @@ func NewSessionNonBlocking(cfg ClusterConfig) (*Session, error) {
 	go func() {
 		if initErr := s.init(); initErr != nil {
 			s.sessionStateMu.Lock()
-			s.initErr = fmt.Errorf("gocql: unable to create session: %v", initErr)
+			s.initErr = fmt.Errorf("gocql: unable to create session: %w", initErr)
 			s.sessionStateMu.Unlock()
 		}
 
@@ -462,7 +469,7 @@ func (s *Session) init() error {
 
 		atomic.AddInt64(&left, 1)
 		go func() {
-			s.pool.addHost(host)
+			s.pool.addHostWithPolicy(host, s.cfg.InitialReconnectionPolicy, true)
 			connectedCh <- struct{}{}
 
 			// if there are no hosts left, then close the hostCh to unblock the loop
@@ -479,6 +486,7 @@ func (s *Session) init() error {
 	if atomic.AddInt64(&left, -1) == 0 {
 		close(connectedCh)
 	}
+	s.initialHosts = hosts
 
 	if s.cfg.disableControlConn {
 		version := s.hostSource.getHostsList()[0].Version()
@@ -499,19 +507,18 @@ func (s *Session) init() error {
 		}
 	}
 
-	readyPolicy, _ := s.policy.(ReadyPolicy)
-	// now loop over connectedCh until it's closed (meaning we've connected to all)
-	// or until the policy says we're ready
-	for range connectedCh {
-		if readyPolicy != nil && readyPolicy.Ready() {
-			break
-		}
+	_, poolReadiness := s.cfg.InitialReconnectionPolicy.(initialPoolReadinessPolicy)
+	if poolReadiness && s.cfg.ReconnectInterval > 0 {
+		go s.reconnectDownedHosts(s.cfg.ReconnectInterval)
+	}
+	if err := s.waitForInitialConnections(connectedCh); err != nil {
+		return err
 	}
 
 	// TODO(zariel): we probably dont need this any more as we verify that we
 	// can connect to one of the endpoints supplied by using the control conn.
 	// See if there are any connections in the pool
-	if s.cfg.ReconnectInterval > 0 {
+	if !poolReadiness && s.cfg.ReconnectInterval > 0 {
 		go s.reconnectDownedHosts(s.cfg.ReconnectInterval)
 	}
 
@@ -519,9 +526,9 @@ func (s *Session) init() error {
 		return ErrNoConnectionsStarted
 	}
 
-	// Invoke KeyspaceChanged to let the policy cache the session keyspace
-	// parameters. This is used by tokenAwareHostPolicy to discover replicas.
-	if !s.cfg.disableControlConn && s.cfg.Keyspace != "" {
+	// Notify other policies after connection setup. Token-aware metadata is
+	// finalized before the readiness check.
+	if _, tokenAware := s.policy.(*tokenAwareHostPolicy); !tokenAware && !s.cfg.disableControlConn && s.cfg.Keyspace != "" {
 		s.policy.KeyspaceChanged(KeyspaceUpdateEvent{Keyspace: s.cfg.Keyspace})
 	}
 
@@ -534,6 +541,193 @@ func (s *Session) init() error {
 	s.sessionStateMu.Unlock()
 
 	return nil
+}
+
+// hasUsableInitialConnection checks current pools without consuming a query plan.
+// A query plan can be unbounded or reserve a host until its result is reported.
+func (s *Session) hasUsableInitialConnection(eligible func(*HostInfo) bool) bool {
+	usable := false
+	s.pool.iteratePool(func(info HostPoolInfo) bool {
+		host := info.(*hostConnPool).host
+		usable = host.IsUp() && !info.IsClosed() && info.GetConnectionCount() > 0 &&
+			eligible(host)
+		return !usable
+	})
+	return usable
+}
+
+func (s *Session) waitForInitialConnections(connectedCh <-chan struct{}) error {
+	// Finalize replica metadata before deciding which hosts are usable.
+	if _, tokenAware := s.policy.(*tokenAwareHostPolicy); tokenAware && !s.cfg.disableControlConn && s.cfg.Keyspace != "" {
+		s.policy.KeyspaceChanged(KeyspaceUpdateEvent{Keyspace: s.cfg.Keyspace})
+	}
+	return s.waitForInitialConnectionReadiness(connectedCh)
+}
+
+func (s *Session) waitForInitialConnectionReadiness(connectedCh <-chan struct{}) error {
+	if policy, ok := s.cfg.InitialReconnectionPolicy.(initialPoolReadinessPolicy); ok {
+		return s.waitForPoolReadiness(policy, connectedCh)
+	}
+	readyPolicy, _ := s.policy.(ReadyPolicy)
+	eligible := initialHostEligibility(s.policy, s.cfg.Keyspace)
+	var waitCh <-chan time.Time
+	waitExpired := false
+	bounded := false
+	if policy, ok := s.cfg.InitialReconnectionPolicy.(interface{ GetMaxWaitTime() time.Duration }); ok && readyPolicy == nil && eligible != nil {
+		bounded = true
+		if wait := policy.GetMaxWaitTime(); wait > 0 {
+			timer := time.NewTimer(wait)
+			defer timer.Stop()
+			waitCh = timer.C
+		} else {
+			waitExpired = true
+		}
+	}
+	for {
+		select {
+		case _, ok := <-connectedCh:
+			if !ok {
+				if bounded && !s.hasUsableInitialConnection(eligible) {
+					if s.pool.Size() > 0 {
+						if err := s.policy.IsOperational(s); err != nil {
+							return fmt.Errorf("gocql: unable to create session: %v", err)
+						}
+					}
+					return ErrNoConnectionsStarted
+				}
+				return nil
+			}
+		case <-s.hostUpCh:
+		case <-waitCh:
+			waitExpired = true
+			waitCh = nil
+		case <-s.ctx.Done():
+			return s.ctx.Err()
+		}
+		if (readyPolicy != nil && readyPolicy.Ready()) || (readyPolicy == nil && waitExpired && s.hasUsableInitialConnection(eligible)) {
+			return nil
+		}
+	}
+}
+
+func (s *Session) initialPoolStates() []InitialHostPoolState {
+	states := make([]InitialHostPoolState, 0, len(s.initialHosts))
+	for _, host := range s.initialHosts {
+		state := InitialHostPoolState{Host: host}
+		if pool, ok := s.pool.getPool(host); ok {
+			pool.mu.RLock()
+			state.Host = pool.host
+			if _, unknown := pool.connPicker.(nopConnPicker); !unknown {
+				count, remaining := pool.connPicker.Size()
+				state.TargetConnections = count + remaining
+				if !pool.closed && pool.host.IsUp() {
+					state.Connections = count
+				}
+			}
+			pool.mu.RUnlock()
+		}
+		states = append(states, state)
+	}
+	return states
+}
+
+func (s *Session) notifyInitialPoolProgress() {
+	if _, ok := s.cfg.InitialReconnectionPolicy.(initialPoolReadinessPolicy); ok {
+		select {
+		case s.hostUpCh <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (s *Session) recordInitialPoolError(host *HostInfo, err error) {
+	if _, ok := s.cfg.InitialReconnectionPolicy.(initialPoolReadinessPolicy); !ok {
+		return
+	}
+	s.initialErrorsMu.Lock()
+	defer s.initialErrorsMu.Unlock()
+	if !s.initialReadinessDone {
+		s.initialErrors = append(s.initialErrors, fmt.Errorf("host %s (%s): %w", host.HostID(), host.ConnectAddressAndPort(), err))
+	}
+}
+
+func (s *Session) initialConnectionFailure() error {
+	s.initialErrorsMu.Lock()
+	s.initialReadinessDone = true
+	errors := slices.Clone(s.initialErrors)
+	s.initialErrorsMu.Unlock()
+	return &InitialConnectionError{Pools: s.initialPoolStates(), Errors: errors}
+}
+
+func (s *Session) initialHostAttemptCompleted(host *HostInfo) {
+	if _, ok := s.cfg.InitialReconnectionPolicy.(initialPoolReadinessPolicy); !ok {
+		return
+	}
+	s.initialErrorsMu.Lock()
+	defer s.initialErrorsMu.Unlock()
+	if !s.initialReadinessDone {
+		if s.initialHostAttempts == nil {
+			s.initialHostAttempts = make(map[*HostInfo]struct{})
+		}
+		s.initialHostAttempts[host] = struct{}{}
+	}
+}
+
+func (s *Session) waitForPoolReadiness(policy initialPoolReadinessPolicy, connectedCh <-chan struct{}) error {
+	defer func() {
+		s.initialErrorsMu.Lock()
+		s.initialReadinessDone = true
+		s.initialErrors = nil
+		s.initialHostAttempts = nil
+		s.initialErrorsMu.Unlock()
+	}()
+	deadline := time.Now().Add(policy.GetTimeout())
+	timer := time.NewTimer(time.Until(deadline))
+	defer timer.Stop()
+	ready := policy.GetPoolReadiness()
+	hostReady, _ := s.policy.(ReadyPolicy)
+	eligible := initialHostEligibility(s.policy, s.cfg.Keyspace)
+	for {
+		if err := s.ctx.Err(); err != nil {
+			return err
+		}
+		if !time.Now().Before(deadline) {
+			return s.initialConnectionFailure()
+		}
+		states := s.initialPoolStates()
+		usable := false
+		allConnected := len(states) > 0
+		for _, state := range states {
+			allConnected = allConnected && state.Connections > 0
+			if state.Connections > 0 && (eligible == nil || eligible(state.Host.(*HostInfo))) {
+				usable = true
+			}
+		}
+		// Opaque policies need to declare readiness explicitly before we can
+		// return on a subset of hosts. Never consume an arbitrary query plan.
+		if eligible == nil && hostReady == nil {
+			usable = allConnected
+		}
+		if usable && (hostReady == nil || hostReady.Ready()) && ready(states) {
+			if !time.Now().Before(deadline) {
+				return s.initialConnectionFailure()
+			}
+			return nil
+		}
+		select {
+		case _, ok := <-connectedCh:
+			if !ok {
+				// Initial first-connection attempts can finish before background
+				// pool fills. Completion must not bypass the custom requirement.
+				connectedCh = nil
+			}
+		case <-s.hostUpCh:
+		case <-timer.C:
+			return s.initialConnectionFailure()
+		case <-s.ctx.Done():
+			return s.ctx.Err()
+		}
+	}
 }
 
 // AwaitSchemaAgreement will wait until schema versions across all nodes in the
@@ -560,27 +754,39 @@ func (s *Session) reconnectDownedHosts(intv time.Duration) {
 	for {
 		select {
 		case <-reconnectTicker.C:
-			hosts := s.hostSource.getHostsList()
-
-			// Print session.hostSource for debug.
-			if debug.Enabled {
-				buf := bytes.NewBufferString("Session.hostSource:")
-				for _, h := range hosts {
-					buf.WriteString("[" + h.ConnectAddress().String() + ":" + h.State().String() + "]")
-				}
-				s.logger.Println(buf.String())
-			}
-
-			for _, h := range hosts {
-				if h.IsUp() {
-					continue
-				}
-				// we let the pool call handleNodeConnected to change the host state
-				s.pool.addHost(h)
-			}
+			s.reconnectDownedHostsOnce()
 		case <-s.ctx.Done():
 			return
 		}
+	}
+}
+
+func (s *Session) reconnectDownedHostsOnce() {
+	hosts := s.hostSource.getHostsList()
+	if debug.Enabled {
+		buf := bytes.NewBufferString("Session.hostSource:")
+		for _, h := range hosts {
+			buf.WriteString("[" + h.ConnectAddress().String() + ":" + h.State().String() + "]")
+		}
+		s.logger.Println(buf.String())
+	}
+	_, strict := s.cfg.InitialReconnectionPolicy.(initialPoolReadinessPolicy)
+	for _, h := range hosts {
+		if h.IsUp() {
+			continue
+		}
+		if strict && !s.initialized() {
+			// The initial fill must own this host's first connection operation.
+			// Only subsequent recovery attempts use ReconnectionPolicy.
+			s.initialErrorsMu.Lock()
+			_, attempted := s.initialHostAttempts[h]
+			s.initialErrorsMu.Unlock()
+			if !attempted {
+				continue
+			}
+		}
+		// The pool calls handleNodeConnected to change the host state.
+		s.pool.addHost(h)
 	}
 }
 

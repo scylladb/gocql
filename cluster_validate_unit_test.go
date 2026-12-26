@@ -27,6 +27,24 @@ func TestValidateRejects(t *testing.T) {
 			c.AuthProvider = func(*HostInfo) (Authenticator, error) { return nil, nil }
 		}, "both Authenticator and AuthProvider"},
 		{"NilInitialReconnectionPolicy", func(c *ClusterConfig) { c.InitialReconnectionPolicy = nil }, "InitialReconnectionPolicy is nil"},
+		{"NegativeInitialWait", func(c *ClusterConfig) {
+			c.InitialReconnectionPolicy = &BoundedInitialReconnectionPolicy{ReconnectionPolicy: &NoReconnectionPolicy{}, MaxWaitTime: -time.Second}
+		}, "InitialReconnectionPolicy.GetMaxWaitTime"},
+		{"MissingInitialAttemptsPolicy", func(c *ClusterConfig) {
+			c.InitialReconnectionPolicy = &BoundedInitialReconnectionPolicy{}
+		}, "InitialReconnectionPolicy.GetMaxRetries"},
+		{"MissingPoolAttemptsPolicy", func(c *ClusterConfig) {
+			c.InitialReconnectionPolicy = &PoolReadinessPolicy{}
+		}, "InitialReconnectionPolicy.GetMaxRetries"},
+		{"MissingPoolReadiness", func(c *ClusterConfig) {
+			c.InitialReconnectionPolicy = &PoolReadinessPolicy{ReconnectionPolicy: &NoReconnectionPolicy{}, Timeout: time.Second}
+		}, "InitialReconnectionPolicy.GetPoolReadiness"},
+		{"MissingPoolTimeout", func(c *ClusterConfig) {
+			c.InitialReconnectionPolicy = &PoolReadinessPolicy{ReconnectionPolicy: &NoReconnectionPolicy{}, Ready: func([]InitialHostPoolState) bool { return true }}
+		}, "InitialReconnectionPolicy.GetTimeout"},
+		{"NegativePoolTimeout", func(c *ClusterConfig) {
+			c.InitialReconnectionPolicy = &PoolReadinessPolicy{ReconnectionPolicy: &NoReconnectionPolicy{}, Ready: func([]InitialHostPoolState) bool { return true }, Timeout: -time.Second}
+		}, "InitialReconnectionPolicy.GetTimeout"},
 		{"InitialReconnectionPolicyNoRetries", func(c *ClusterConfig) {
 			c.InitialReconnectionPolicy = &ConstantReconnectionPolicy{MaxRetries: 0}
 		}, "InitialReconnectionPolicy.GetMaxRetries"},

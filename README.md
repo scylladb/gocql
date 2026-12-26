@@ -41,6 +41,7 @@ It also provides support for shard aware ports, a faster way to connect to all s
   - [5.2 Client routes (PrivateLink)](#52-client-routes-privatelink)
   - [5.3 Iterator](#53-iterator)
   - [5.4 Compression](#54-compression)
+  - [5.5 Session startup](#55-session-startup)
 - [6. Contributing](#6-contributing)
 
 ## 1. Sunsetting Model
@@ -359,6 +360,94 @@ The two modules are released with the same version from one workflow run. The ro
 repository tag for the nested module is
 prefixed with its directory (`lz4/v1.19.0`), while the version in a `go.mod` directive is
 `v1.19.0`.
+
+### 5.5 Session startup
+
+`InitialReconnectionPolicy` controls attempts during protocol discovery,
+control-connection setup and initial host-pool creation. `ReconnectionPolicy`
+controls later pool refills and reconnections.
+
+By default, initial connections get one attempt. After discovery, session creation
+waits up to one second for all hosts, then returns if at least one host is usable.
+Other hosts keep connecting in the background. If none is usable yet, startup
+keeps waiting until an initial attempt succeeds or all attempts finish.
+
+To configure initial retries and the wait independently of normal recovery:
+
+```go
+cluster.InitialReconnectionPolicy = &gocql.BoundedInitialReconnectionPolicy{
+    ReconnectionPolicy: &gocql.ConstantReconnectionPolicy{
+        MaxRetries: 2,
+        Interval:   100 * time.Millisecond,
+    },
+    MaxWaitTime: 2 * time.Second,
+}
+```
+
+Set `MaxWaitTime` to zero to return after the first usable host. Use a plain
+reconnection policy, such as `&gocql.NoReconnectionPolicy{}`, to wait for every
+initial host attempt. An explicit `ReadyPolicy` on the host selection policy
+takes precedence over this wait limit. Bounded waiting supports the built-in
+round-robin, datacenter-aware and rack-aware policies, and token-aware policies
+using these fallbacks. Other host policies keep waiting for every initial host
+attempt.
+
+`MaxWaitTime` is a grace period for initial host pools, not a deadline for the
+whole `CreateSession` call. `ConnectTimeout` limits protocol setup queries
+independently. It also limits TCP dialing when neither `Dialer` nor `HostDialer`
+is configured.
+
+For custom connection requirements, select `PoolReadinessPolicy` through the
+same setting. For example, require three hosts with at least 80% of each pool's
+target connections:
+
+```go
+cluster.InitialReconnectionPolicy = &gocql.PoolReadinessPolicy{
+    ReconnectionPolicy: &gocql.NoReconnectionPolicy{},
+    Timeout: 10 * time.Second,
+    Ready: func(pools []gocql.InitialHostPoolState) bool {
+        ready := 0
+        for _, pool := range pools {
+            if pool.TargetConnections > 0 &&
+                pool.Connections >= int(math.Ceil(0.8*float64(pool.TargetConnections))) {
+                ready++
+            }
+        }
+        return ready >= 3
+    },
+}
+```
+
+To require 80% of hosts to have full pools, count pools where
+`TargetConnections > 0 && Connections >= TargetConnections` and require
+`ready >= int(math.Ceil(0.8*float64(len(pools))))`. To require every host to
+have at least one connection, require `Connections >= 1` for every entry.
+
+The snapshot includes all initially discovered hosts accepted by `HostFilter`,
+including hosts that have not connected yet. Newly discovered hosts do not change
+the denominator during startup. A replacement pool reports current metadata for
+the same host ID. Use `pool.Host` metadata in the callback to
+select a datacenter or other subset. A target of zero means it is not known yet;
+after the first connection it is `NumConns` for ordinary pools or the shard count
+for shard-aware pools. Excess shard connections do not count toward readiness.
+Callbacks run serially outside driver locks and must not block.
+
+The callback must succeed even after all first-host attempts finish. A configured
+host-selection `ReadyPolicy` must also be satisfied, and an eligible usable host
+is still required. For custom or wrapped host-selection policies whose eligibility
+the driver cannot inspect, implement `ReadyPolicy` to declare when the policy can
+route queries; otherwise every initial host must have a live connection.
+Connections continue filling in the background after startup.
+With a positive `ReconnectInterval`, periodic recovery of DOWN hosts also runs
+while this custom policy waits.
+Unlike the default grace period, this policy's positive `Timeout` is a deadline
+for meeting the pool condition after discovery/control setup. Failure returns
+`*gocql.InitialConnectionError`; use `errors.As` to inspect its `Pools` and
+`Errors`. It retains pool connection failures observed during startup, including
+failures before a successful retry, connection losses and failed recovery
+attempts, with host attribution. `errors.Is` can inspect those
+underlying errors. Pending attempts have no failure to report; an unmet condition
+can also fail with no connection errors, so the final pool counts are included.
 
 ## 6. Contributing
 
