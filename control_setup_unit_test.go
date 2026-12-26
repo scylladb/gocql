@@ -193,9 +193,8 @@ func TestSingleHostQueryExecutorRunsQueries(t *testing.T) {
 	}
 }
 
-// The control connection retries a failed query through its retry policy:
-// SimpleRetryPolicy{NumRetries: 3}, so four attempts, and then reports the
-// error.
+// The default policy retries an overload error three times on the only
+// available connection.
 func TestSingleHostQueryExecutorRetriesFailedQuery(t *testing.T) {
 	t.Parallel()
 
@@ -212,6 +211,92 @@ func TestSingleHostQueryExecutorRetriesFailedQuery(t *testing.T) {
 	}
 	if n := atomic.LoadInt64(&srv.nKillReq); n != 4 {
 		t.Fatalf("server saw %d attempts, want 4", n)
+	}
+}
+
+func TestSingleHostQueryExecutorRetryPolicy(t *testing.T) {
+	t.Parallel()
+
+	writeTimeout := &RequestErrWriteTimeout{WriteType: "UNLOGGED_BATCH"}
+	downgrade := &DowngradingConsistencyRetryPolicy{ConsistencyLevelsToTry: []Consistency{One}}
+	for _, tc := range []struct {
+		name                    string
+		policy                  RetryPolicy
+		err                     error
+		idempotent              bool
+		wantAttempts            int
+		wantPotentiallyExecuted bool
+	}{
+		{"NoResponse", nil, ErrTimeoutNoResponse, false, 1, true},
+		{"WriteTimeout", nil, writeTimeout, false, 1, true},
+		{"NoRetries", &SimpleRetryPolicy{NumRetries: 0}, ErrNoStreams, true, 1, false},
+		{"Rethrow", &fixedRetryPolicy{maxRetries: 1, retryType: Rethrow}, ErrNoStreams, true, 1, false},
+		{"Ignore", &fixedRetryPolicy{maxRetries: 1, retryType: Ignore}, ErrNoStreams, true, 1, false},
+		{"UnsafeWrite", downgrade, writeTimeout, false, 1, true},
+		{"IdempotentWrite", downgrade, writeTimeout, true, 2, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := ClusterConfig{RetryPolicy: tc.policy, DefaultIdempotence: tc.idempotent}
+			s := &Session{cfg: cfg, logger: nopLogger{}}
+			e := SingleHostQueryExecutor{session: s, control: createControlConn(s)}
+			attempts := 0
+			conn := &pagingTestConn{executeQueryFunc: func(context.Context, *Query) *Iter {
+				attempts++
+				if tc.err == ErrTimeoutNoResponse {
+					return &Iter{err: &QueryError{err: tc.err, potentiallyExecuted: true}}
+				}
+				return &Iter{err: tc.err}
+			}}
+			e.control.conn.Store(&connHost{conn: conn, host: &HostInfo{}})
+
+			const stmt = "UPDATE t SET v = ? WHERE id = ?"
+			err := e.Exec(stmt, 2, 1)
+			if attempts != tc.wantAttempts {
+				t.Fatalf("got %d executions, want %d", attempts, tc.wantAttempts)
+			}
+			if !errors.Is(err, tc.err) {
+				t.Fatalf("got %v, want %v", err, tc.err)
+			}
+			var qe *QueryError
+			if !errors.As(err, &qe) || qe.IsIdempotent() != tc.idempotent ||
+				qe.PotentiallyExecuted() != tc.wantPotentiallyExecuted {
+				t.Fatalf("unexpected query error: %#v", err)
+			}
+		})
+	}
+}
+
+func TestSingleHostQueryExecutorRetryConnection(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name     string
+		decision RetryType
+		want     error
+	}{
+		{"Retry", Retry, ErrConnectionClosed},
+		{"RetryNextHost", RetryNextHost, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &Session{logger: nopLogger{}}
+			s.cfg.RetryPolicy = &fixedRetryPolicy{maxRetries: 1, retryType: tc.decision}
+			e := SingleHostQueryExecutor{session: s, control: createControlConn(s)}
+			replacement := &pagingTestConn{executeQueryFunc: func(context.Context, *Query) *Iter {
+				return &Iter{}
+			}}
+			original := &pagingTestConn{executeQueryFunc: func(_ context.Context, qry *Query) *Iter {
+				if qry.Attempts() > 0 {
+					return &Iter{err: ErrConnectionClosed}
+				}
+				e.control.conn.Store(&connHost{conn: replacement, host: &HostInfo{}})
+				return &Iter{err: ErrNoStreams}
+			}}
+			e.control.conn.Store(&connHost{conn: original, host: &HostInfo{}})
+
+			if err := e.Iter("SELECT now() FROM system.local").Close(); !errors.Is(err, tc.want) {
+				t.Fatalf("got %v, want %v", err, tc.want)
+			}
+		})
 	}
 }
 

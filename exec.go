@@ -1,6 +1,8 @@
 package gocql
 
 import (
+	"context"
+	"errors"
 	"fmt"
 )
 
@@ -8,9 +10,10 @@ import (
 // connected to only a single node.
 // The executor opens only a single connection to a node and does not use
 // connection pools.
-// Consistency level used is ONE.
-// Retry policy is applied, attempts are visible in query metrics but query
-// observer is not notified.
+// Queries start at consistency ONE and use the cluster's retry policy and
+// default idempotence. Retry reuses the same connection. RetryNextHost
+// selects the current connection, which may still be the same one.
+// Attempts are visible in query metrics but the query observer is not notified.
 type SingleHostQueryExecutor struct {
 	session *Session
 	control *controlConn
@@ -18,13 +21,45 @@ type SingleHostQueryExecutor struct {
 
 // Exec executes the query without returning any rows.
 func (e SingleHostQueryExecutor) Exec(stmt string, values ...any) error {
-	return e.control.query(stmt, values...).Close()
+	return e.Iter(stmt, values...).Close()
 }
 
 // Iter executes the query and returns an iterator capable of iterating
 // over all results.
 func (e SingleHostQueryExecutor) Iter(stmt string, values ...any) *Iter {
-	return e.control.query(stmt, values...)
+	qry := e.session.Query(stmt, values...).Consistency(One).RoutingKey([]byte{}).Trace(nil)
+	policy := qry.retryPolicy()
+	if policy == nil {
+		policy = defaultRetryPolicy
+	}
+	ch := e.control.getConn()
+	var potentiallyExecuted bool
+	for {
+		iter := ch.attemptQuery(qry)
+		if iter.err == nil {
+			return iter
+		}
+
+		cancelled := errors.Is(iter.err, context.Canceled) || errors.Is(iter.err, context.DeadlineExceeded)
+		qErr := queryErrorForRetry(iter.err, potentiallyExecuted || cancelled, qry.IsIdempotent())
+		iter.err = qErr
+		if cancelled || !policy.Attempt(qry) {
+			return iter
+		}
+		switch policy.GetRetryType(qErr) {
+		case Retry:
+			// Keep the connection used for this attempt.
+		case RetryNextHost:
+			ch = e.control.getConn()
+		case Rethrow, Ignore:
+			return iter
+		default:
+			iter.err = ErrUnknownRetryType
+			return iter
+		}
+		potentiallyExecuted = qErr.PotentiallyExecuted()
+		iter.finalize(true)
+	}
 }
 
 func (e SingleHostQueryExecutor) Close() {

@@ -586,18 +586,21 @@ func (c *controlConn) query(statement string, values ...any) (iter *Iter) {
 	return c.runQuery(c.session.Query(statement, values...).Consistency(One).RoutingKey([]byte{}).Trace(nil))
 }
 
-// query will return nil if the connection is closed or nil
+func (ch *connHost) attemptQuery(qry *Query) *Iter {
+	qry.conn = ch.conn
+	iter := ch.conn.executeQuery(context.TODO(), qry)
+
+	if debug.Enabled && iter.err != nil {
+		qry.session.logger.Printf("control: error executing %q: %v\n", qry.stmt, iter.err)
+	}
+
+	qry.AddAttempts(1, ch.host)
+	return iter
+}
+
 func (c *controlConn) runQuery(qry *Query) (iter *Iter) {
 	for {
-		ch := c.getConn()
-		qry.conn = ch.conn
-		iter = ch.conn.executeQuery(context.TODO(), qry)
-
-		if debug.Enabled && iter.err != nil {
-			c.session.logger.Printf("control: error executing %q: %v\n", qry.stmt, iter.err)
-		}
-
-		qry.AddAttempts(1, ch.host)
+		iter = c.getConn().attemptQuery(qry)
 		if iter.err == nil || !c.retry.Attempt(qry) {
 			break
 		}
