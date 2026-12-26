@@ -126,14 +126,16 @@ func DecArray4(p []byte, v *[4]byte) error {
 	case 0:
 		*v = [4]byte{}
 	case 4:
-		*v = [4]byte{}
-		copy(v[:], p)
+		var tmp [4]byte
+		copy(tmp[:], p)
+		*v = tmp
 	case 16:
 		if !isFist10Zeros(p) {
 			return fmt.Errorf("failed to unmarshal inet: can not unmarshal ipV6 into [4]byte")
 		}
-		*v = [4]byte{}
-		copy(v[:], p[12:16])
+		var tmp [4]byte
+		copy(tmp[:], p[12:16])
+		*v = tmp
 	default:
 		return errWrongDataLen
 	}
@@ -174,8 +176,9 @@ func DecArray16(p []byte, v *[16]byte) error {
 	case 0:
 		*v = [16]byte{}
 	case 4, 16:
-		*v = [16]byte{}
-		copy(v[:], p)
+		var tmp [16]byte
+		copy(tmp[:], p)
+		*v = tmp
 	default:
 		return errWrongDataLen
 	}
