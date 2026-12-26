@@ -1875,6 +1875,7 @@ type Query struct {
 	skipPrepare                bool
 	disableSkipMetadata        bool
 	defaultTimestamp           bool
+	explicitTimestamp          bool
 	// prepareCache caches whether shouldPrepare has been computed.
 	// Since q.stmt is immutable after construction, the result never
 	// changes. Accessed atomically because speculative execution may
@@ -2050,15 +2051,15 @@ func (q *Query) DefaultTimestamp(enable bool) *Query {
 	return q
 }
 
-// WithTimestamp will enable the with default timestamp flag on the query
-// like DefaultTimestamp does. But also allows to define value for timestamp.
-// It works the same way as USING TIMESTAMP in the query itself, but
-// should not break prepared query optimization.
+// WithTimestamp sets the default timestamp for the query in microseconds
+// since the Unix epoch. Zero specifies the epoch itself. An explicit
+// USING TIMESTAMP clause in a statement takes precedence.
 //
 // Only available on protocol >= 3
 func (q *Query) WithTimestamp(timestamp int64) *Query {
 	q.DefaultTimestamp(true)
 	q.defaultTimestampValue = timestamp
+	q.explicitTimestamp = true
 	return q
 }
 
@@ -2130,6 +2131,7 @@ func cloneQuery(q *Query, metrics *queryMetrics) *Query {
 		skipPrepare:                q.skipPrepare,
 		disableSkipMetadata:        q.disableSkipMetadata,
 		defaultTimestamp:           q.defaultTimestamp,
+		explicitTimestamp:          q.explicitTimestamp,
 		prepareCache:               atomic.LoadUint32(&q.prepareCache),
 	}
 }
@@ -3394,11 +3396,12 @@ type Batch struct {
 	Entries               []BatchEntry
 	defaultTimestampValue int64
 	// requestTimeout is a timeout on waiting for response from server
-	requestTimeout   time.Duration
-	serialCons       Consistency
-	Cons             Consistency
-	defaultTimestamp bool
-	Type             BatchType
+	requestTimeout    time.Duration
+	serialCons        Consistency
+	Cons              Consistency
+	defaultTimestamp  bool
+	explicitTimestamp bool
+	Type              BatchType
 }
 
 // NewBatch creates a new batch operation using defaults defined in the cluster
@@ -3631,15 +3634,15 @@ func (b *Batch) DefaultTimestamp(enable bool) *Batch {
 	return b
 }
 
-// WithTimestamp will enable the with default timestamp flag on the query
-// like DefaultTimestamp does. But also allows to define value for timestamp.
-// It works the same way as USING TIMESTAMP in the query itself, but
-// should not break prepared query optimization.
+// WithTimestamp sets the default timestamp for the batch in microseconds
+// since the Unix epoch. Zero specifies the epoch itself. An explicit
+// USING TIMESTAMP clause in a statement takes precedence.
 //
 // Only available on protocol >= 3
 func (b *Batch) WithTimestamp(timestamp int64) *Batch {
 	b.DefaultTimestamp(true)
 	b.defaultTimestampValue = timestamp
+	b.explicitTimestamp = true
 	return b
 }
 
