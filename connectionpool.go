@@ -480,6 +480,9 @@ func (pool *hostConnPool) fillWithPolicy(policy ReconnectionPolicy, initial bool
 	// fill only the first connection synchronously
 	if startCount == 0 {
 		err := pool.connectWithPolicy(policy)
+		if initial {
+			pool.session.initialHostAttemptCompleted(pool.host)
+		}
 		pool.logConnectErr(err, initial)
 
 		if err != nil {
@@ -618,6 +621,14 @@ func (pool *hostConnPool) connect() (err error) {
 }
 
 func (pool *hostConnPool) connectWithPolicy(reconnectionPolicy ReconnectionPolicy) (err error) {
+	// Record every failed attempt, including failures before a successful retry.
+	// The deferred check also covers keyspace setup and pool admission errors.
+	recorded := false
+	defer func() {
+		if err != nil && !recorded {
+			pool.session.recordInitialPoolError(pool.host, err)
+		}
+	}()
 	pool.mu.Lock()
 	shardID, nrShards := pool.connPicker.NextShard()
 	pool.mu.Unlock()
@@ -632,9 +643,12 @@ func (pool *hostConnPool) connectWithPolicy(reconnectionPolicy ReconnectionPolic
 	}
 	for i := 0; i < maxRetries; i++ {
 		conn, err = pool.session.connectShard(pool.session.ctx, pool.host, pool, shardID, nrShards)
+		recorded = false
 		if err == nil {
 			break
 		}
+		pool.session.recordInitialPoolError(pool.host, err)
+		recorded = true
 		if opErr, isOpErr := err.(*net.OpError); isOpErr {
 			// if the error is not a temporary error (ex: network unreachable) don't
 			//  retry
@@ -674,6 +688,10 @@ func (pool *hostConnPool) connectWithPolicy(reconnectionPolicy ReconnectionPolic
 		conn.Close()
 		return errPoolClosed
 	}
+	if conn.Closed() {
+		pool.mu.Unlock()
+		return ErrConnectionClosed
+	}
 
 	// lazily initialize the connPicker when we know the required type
 	pool.initConnPicker(conn)
@@ -687,6 +705,7 @@ func (pool *hostConnPool) connectWithPolicy(reconnectionPolicy ReconnectionPolic
 	}
 	pool.mu.Unlock()
 	conn.finalizeConnection()
+	pool.session.notifyInitialPoolProgress()
 
 	return nil
 }
@@ -727,6 +746,10 @@ func (pool *hostConnPool) HandleError(conn *Conn, err error, closed bool) {
 	}
 
 	pool.connPicker.Remove(conn)
+	if err != nil {
+		pool.session.recordInitialPoolError(pool.host, err)
+	}
+	pool.session.notifyInitialPoolProgress()
 	go pool.fill_debounce()
 }
 
