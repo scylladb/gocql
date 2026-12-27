@@ -1414,9 +1414,20 @@ func unmarshalMap(info CollectionType, data []byte, value any) error {
 		return unmarshalErrorf("unmarshal map: invalid size %d", n)
 	}
 	rv.Set(reflect.MakeMapWithSize(t, n))
+	if n == 0 {
+		return nil
+	}
 	// If rv was an interface, get the underlying map
 	if rv.Kind() == reflect.Interface {
 		rv = rv.Elem()
+	}
+	keyType := t.Key()
+	if keyType.Kind() == reflect.Interface && keyType.NumMethod() == 0 {
+		// Text decoded into any is a []byte, which cannot be used as a map key.
+		switch info.Key.Type() {
+		case TypeText, TypeVarchar:
+			keyType = reflect.TypeFor[string]()
+		}
 	}
 	data = data[p:]
 	for i := 0; i < n; i++ {
@@ -1425,7 +1436,7 @@ func unmarshalMap(info CollectionType, data []byte, value any) error {
 			return err
 		}
 		data = data[p:]
-		key := reflect.New(t.Key())
+		key := reflect.New(keyType)
 		// In case m < 0, the key is null, and unmarshalData should be nil.
 		var unmarshalData []byte
 		if m >= 0 {
