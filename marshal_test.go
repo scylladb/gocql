@@ -1072,6 +1072,25 @@ func TestUnmarshalMapWithInterfaceKeysAndValues(t *testing.T) {
 	}
 }
 
+func TestUnmarshalMapRejectsNonComparableKey(t *testing.T) {
+	t.Parallel()
+
+	info := CollectionType{
+		NativeType: NewNativeType(protoVersion4, TypeMap),
+		Key:        NewNativeType(protoVersion4, TypeBlob),
+		Elem:       NewNativeType(protoVersion4, TypeInt),
+	}
+	data, err := Marshal(info, map[string]int{"key": 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[any]int
+	err = Unmarshal(info, data, &got)
+	if _, ok := err.(UnmarshalError); !ok || !strings.Contains(err.Error(), "not comparable") {
+		t.Fatalf("expected an UnmarshalError for a non-comparable blob key, got %v", err)
+	}
+}
+
 // TestUnmarshalListWithVectorIntoInterface tests that lists containing vectors
 // can be unmarshaled into *any (issue #692)
 func TestUnmarshalListWithVectorIntoInterface(t *testing.T) {

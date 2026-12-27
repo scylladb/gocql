@@ -1470,6 +1470,9 @@ func unmarshalMap(info CollectionType, data []byte, value any) error {
 			return err
 		}
 
+		if !key.Elem().Comparable() {
+			return unmarshalErrorf("unmarshal map: decoded key of type %T is not comparable", key.Elem().Interface())
+		}
 		rv.SetMapIndex(key.Elem(), val.Elem())
 	}
 	return nil
