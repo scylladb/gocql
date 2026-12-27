@@ -39,10 +39,11 @@ func DecInt64(p []byte, v *int64) error {
 			return fmt.Errorf("failed to unmarshal duration: to unmarshal into (int64) the months value should be 0")
 		}
 		if p[1] == 0 {
-			var ok bool
-			if *v, ok = decNanos64(p); !ok {
+			n, ok := decNanos64(p)
+			if !ok {
 				return errBrokenData
 			}
+			*v = n
 		} else {
 			d, n, ok := decDaysNanos64(p)
 			if !ok {
@@ -51,9 +52,10 @@ func DecInt64(p []byte, v *int64) error {
 			if !validSignDateNanos(d, n) {
 				return errInvalidSign
 			}
-			if *v, ok = daysToNanos(d, n); !ok {
+			if n, ok = daysToNanos(d, n); !ok {
 				return fmt.Errorf("failed to unmarshal duration: to unmarshal into (int64) the data value should be in int64 range")
 			}
+			*v = n
 		}
 	}
 	return nil
@@ -168,10 +170,11 @@ func DecDur(p []byte, v *time.Duration) error {
 			return fmt.Errorf("failed to unmarshal duration: to unmarshal into (time.Duration) the months value should be 0")
 		}
 		if p[1] == 0 {
-			var ok bool
-			if *v, ok = decNanosDur(p); !ok {
+			n, ok := decNanosDur(p)
+			if !ok {
 				return errBrokenData
 			}
+			*v = n
 		} else {
 			d, n, ok := decDaysNanosDur(p)
 			if !ok {
@@ -240,13 +243,15 @@ func DecDuration(p []byte, v *Duration) error {
 		return errWrongDataLen
 	default:
 		var ok bool
-		v.Months, v.Days, v.Nanoseconds, ok = decVints(p)
+		var val Duration
+		val.Months, val.Days, val.Nanoseconds, ok = decVints(p)
 		if !ok {
 			return errBrokenData
 		}
-		if !v.Valid() {
+		if !val.Valid() {
 			return errInvalidSign
 		}
+		*v = val
 	}
 	return nil
 }
