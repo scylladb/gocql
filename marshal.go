@@ -1688,6 +1688,9 @@ func unmarshalTuple(info TypeInfo, data []byte, value any) error {
 	tuple := info.(TupleTypeInfo)
 	switch v := value.(type) {
 	case []any:
+		if len(v) < len(tuple.Elems) {
+			return unmarshalErrorf("can not unmarshal tuple into slice of length %d need %d elements", len(v), len(tuple.Elems))
+		}
 		for i, elem := range tuple.Elems {
 			// each element inside data is a [bytes]
 			var p []byte
