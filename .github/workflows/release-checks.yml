@@ -62,7 +62,7 @@ jobs:
 
   driver-matrix:
     needs: preflight
-    uses: scylladb/gocql-driver-matrix/.github/workflows/driver-integration-matrix.yml@master
+    uses: scylladb/gocql-driver-matrix/.github/workflows/driver-integration-matrix.yml@7e5234a1e0ba2995b02319593744684295af4bcb # master
     with:
       driver_ref: ${{ inputs.target }}
       driver_version: ${{ inputs.version }}
