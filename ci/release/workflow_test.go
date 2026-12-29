@@ -122,7 +122,7 @@ func TestQueueGateCoversOrdinaryAndReleaseCandidates(t *testing.T) {
 	}
 	gate := w.Jobs["gate"]
 	if gate.Name != "Release queue validation" || gate.If != "always()" ||
-		!reflect.DeepEqual(gate.Needs, []any{"candidate", "lint", "build", "integration", "coverage", "release-checks", "release-notes"}) {
+		!reflect.DeepEqual(gate.Needs, []any{"candidate", "lint", "build", "integration", "coverage", "release-checks"}) {
 		t.Fatal("the stable required gate must wait for the complete queue result, including failures")
 	}
 	if releaseWorkflowFile(t, "pr.yml").Jobs["gate"].Name != gate.Name {
@@ -164,13 +164,13 @@ func TestQueueGateRejectsFailedAndSkippedRequiredJobs(t *testing.T) {
 		return cmd.Run()
 	}
 	for _, release := range []bool{false, true} {
-		values := map[string]string{"CANDIDATE": "success", "COVERAGE": "success", "RELEASE_NOTES": "success",
+		values := map[string]string{"CANDIDATE": "success", "COVERAGE": "success",
 			"RELEASE": "false", "LINT": "success", "BUILD": "success", "INTEGRATION": "success", "RELEASE_CHECKS": "skipped"}
-		required := []string{"CANDIDATE", "COVERAGE", "RELEASE_NOTES", "LINT", "BUILD", "INTEGRATION"}
+		required := []string{"CANDIDATE", "COVERAGE", "LINT", "BUILD", "INTEGRATION"}
 		if release {
 			values["RELEASE"], values["RELEASE_CHECKS"] = "true", "success"
 			values["LINT"], values["BUILD"], values["INTEGRATION"] = "skipped", "skipped", "skipped"
-			required = []string{"CANDIDATE", "COVERAGE", "RELEASE_NOTES", "RELEASE_CHECKS"}
+			required = []string{"CANDIDATE", "COVERAGE", "RELEASE_CHECKS"}
 		}
 		if err := runGate(values); err != nil {
 			t.Fatalf("valid release=%t gate failed: %v", release, err)

@@ -1,8 +1,6 @@
 // Copyright (C) 2026 ScyllaDB SPDX-License-Identifier: Apache-2.0
 const assert = require('node:assert/strict');
-const {readFileSync, mkdtempSync, mkdirSync, writeFileSync, rmSync} = require('node:fs');
-const {tmpdir} = require('node:os');
-const {spawnSync} = require('node:child_process');
+const {readFileSync} = require('node:fs');
 const {createRequire} = require('node:module');
 const {join} = require('node:path');
 const {test} = require('node:test');
@@ -98,50 +96,6 @@ test('canonical policy matches mixed support files and keeps runtime or unknown 
     const current = await guard.snapshot(fixture({files: [...files, file(name)]}).github, repo, 20);
     assert.equal(current.omit, false, name);
   }
-});
-
-test('queue bootstrap keeps the deployment PR visible using only trusted-base files', async () => {
-  const tooling = steps.find(step => step.id === 'tooling');
-  const directory = mkdtempSync(join(tmpdir(), 'gocql-labeler-'));
-  try {
-    const output = join(directory, 'output');
-    const probe = event => {
-      writeFileSync(output, '');
-      const run = spawnSync('bash', ['-e', '-c', tooling.run], {
-        cwd: directory, env: {...process.env, EVENT_NAME: event, GITHUB_OUTPUT: output}
-      });
-      assert.ifError(run.error);
-      assert.equal(run.status, 0);
-      return readFileSync(output, 'utf8').trim();
-    };
-    assert.equal(probe('merge_group'), 'bootstrap=true');
-    assert.equal(probe('workflow_dispatch'), 'bootstrap=false');
-    mkdirSync(join(directory, '.github/scripts'), {recursive: true});
-    writeFileSync(join(directory, '.github/scripts/release-notes-guard.cjs'), '');
-    assert.equal(probe('merge_group'), 'bootstrap=false');
-  } finally {
-    rmSync(directory, {recursive: true, force: true});
-  }
-  for (const id of ['install', 'guard']) {
-    assert.equal(steps.find(step => step.id === id).if,
-      "success() && steps.tooling.outputs.bootstrap == 'false'");
-  }
-  const states = {target: {outcome: 'success', outputs: {'confirmed-pr': 'true'}},
-    checkout: {outcome: 'success'}, tooling: {outcome: 'success', outputs: {bootstrap: 'true'}},
-    install: {outcome: 'skipped'}, guard: {outcome: 'skipped'}, labeler: {outcome: 'skipped'}};
-  const environment = finalizerEnvironment(states);
-  const noHelper = () => {throw new Error('Must not load queue candidate tooling');};
-  const f = fixture({labels: [label, 'unrelated']});
-  const result = await adapter(f, '', environment, noHelper, 'merge_group');
-  assert.ifError(result.error);
-  assert.deepEqual([...f.labels], ['unrelated']);
-  assert.deepEqual(f.calls, ['remove', 'labels']);
-  for (const options of [{cleanupFailure: true}, {labelFailure: true}, {labelMetadata: [{name: label}]}]) {
-    const failure = await adapter(fixture(options), '', environment, noHelper, 'merge_group');
-    assert.ok(failure.error);
-  }
-  const ordinary = await adapter(fixture(), '', environment, noHelper);
-  assert.match(ordinary.error.message, /predecessor failed/);
 });
 
 test('renames use the actual canonical policy for both prior and current paths', async () => {
@@ -407,19 +361,13 @@ test('actual workflow mapping preserves target safety, cleanup and successful ve
   assert.ok(!success.calls.includes('remove'));
 });
 
-test('target confirmation precedes checkout and accepts manual PR or trusted PR event identity', async () => {
+test('target confirmation precedes checkout and looks up the PR', async () => {
   assert.ok(steps.findIndex(step => step.id === 'target') < steps.findIndex(step => step.id === 'checkout'));
   const manual = fixture();
   const first = await confirm(manual);
   assert.ifError(first.error);
   assert.deepEqual(first.outputs, {'confirmed-pr': 'true'});
   assert.deepEqual(manual.calls, ['get']);
-  const event = fixture({failGetAt: 1});
-  const second = await confirm(event, {repo, eventName: 'pull_request_target',
-    payload: {pull_request: {number: 20}}});
-  assert.ifError(second.error);
-  assert.deepEqual(second.outputs, {'confirmed-pr': 'true'});
-  assert.deepEqual(event.calls, []);
 });
 
 test('ordinary issue, unavailable lookup and mismatched identity never enable label mutation', async () => {
@@ -457,19 +405,6 @@ test('confirmed manual PR retains helper-independent cleanup after later failure
   }
 });
 
-test('trusted PR event confirmation survives later lookup and setup failures', async () => {
-  const f = fixture({labels: [label, 'unrelated'], failGetAt: 1});
-  const target = await confirm(f, {repo, eventName: 'pull_request_target',
-    payload: {pull_request: {number: 20}}});
-  assert.ifError(target.error);
-  await assert.rejects(guard.snapshot(f.github, repo, 20), /lookup unavailable/);
-  const result = await adapter(f, '', {CONFIRMED_PR: target.outputs['confirmed-pr'],
-    GUARD_OUTCOME: 'failure'}, () => {throw new Error('Helper must not be loaded');});
-  assert.match(result.error.message, /predecessor failed/);
-  assert.deepEqual(f.calls, ['get', 'remove']);
-  assert.deepEqual([...f.labels], ['unrelated']);
-});
-
 test('workflow adapters use environment input and emit bounded verified snapshot outputs', async () => {
   assert.equal(workflow.on.workflow_dispatch.inputs.pr_number.type, 'number');
   assert.equal(workflow.jobs.classify.env.PR_NUMBER,
@@ -484,7 +419,7 @@ test('workflow adapters use environment input and emit bounded verified snapshot
   const invalid = await adapter(f, '', {PR_NUMBER: '01'});
   assert.match(invalid.error.message, /canonical positive safe PR number/);
   assert.equal(steps.at(-1).if, 'always()');
-  assert.equal(steps.find(step => step.id === 'checkout').with.ref, '${{ github.event.merge_group.base_sha || github.sha }}');
+  assert.equal(steps.find(step => step.id === 'checkout').with.ref, 'refs/heads/master');
   assert.equal(steps.find(step => step.id === 'checkout').with['persist-credentials'], false);
   assert.equal(steps.find(step => step.id === 'install').run, 'npm ci --ignore-scripts --prefix .github');
   const action = steps.find(step => step.id === 'labeler');
@@ -499,8 +434,8 @@ test('local Jira caller filters only whole marker add/remove events', () => {
   const condition = jira.jobs['jira-sync'].if;
   // GitHub string comparisons are case-insensitive. Normalize event values to
   // exercise that documented expression behavior, including absent labels.
-  const evaluate = (action, name) => new Function('github', `return ${condition}`)({
-    event: {action, label: {name: name?.toLowerCase() ?? ''}}
+  const evaluate = (action, name, ref = 'refs/heads/master') => new Function('github', `return ${condition}`)({
+    ref, event: {action, label: {name: name?.toLowerCase() ?? ''}}
   });
   for (const action of ['labeled', 'unlabeled']) {
     for (const name of [label, 'OMIT-FROM-RELEASE-NOTES', 'Omit-from-release-notes']) {
@@ -511,19 +446,14 @@ test('local Jira caller filters only whole marker add/remove events', () => {
   }
   for (const action of ['opened', 'edited', 'ready_for_review', 'review_requested', 'closed']) {
     assert.equal(evaluate(action, label), true, action);
+    assert.equal(evaluate(action, label, 'refs/heads/feature'), false, action);
+    assert.equal(evaluate(action, label, 'refs/pull/20/merge'), false, action);
   }
+  assert.deepEqual(Object.keys(jira.on), ['pull_request_target']);
   assert.deepEqual(jira.on.pull_request_target.types,
     ['opened', 'edited', 'ready_for_review', 'review_requested', 'labeled', 'unlabeled', 'closed']);
-  assert.equal(jira.jobs['jira-sync'].uses,
-    'scylladb/github-automation/.github/workflows/main_pr_events_jira_sync.yml@main');
-});
-
-test('merged-PR backfills load event tooling rather than the old PR base or head', () => {
-  const expression = steps.find(step => step.id === 'checkout').with.ref.replace(/^\$\{\{\s*|\s*\}\}$/g, '');
-  const checkoutRef = new Function('github', `return ${expression}`);
-  for (const event of [{pull_request: {head: {sha: 'untrusted'}, base: {sha: 'old-base'}}}, {}]) {
-    assert.equal(checkoutRef({sha: 'trusted-default-event', event: {merge_group: {}, ...event}}), 'trusted-default-event');
-  }
+  assert.match(jira.jobs['jira-sync'].uses,
+    /^scylladb\/github-automation\/\.github\/workflows\/main_pr_events_jira_sync\.yml@(main|[0-9a-f]{40})$/);
 });
 
 test('dispatch precondition rejects non-default refs before checkout and unconfirmed cleanup', async () => {
@@ -531,7 +461,7 @@ test('dispatch precondition rejects non-default refs before checkout and unconfi
   const run = new AsyncFunction('context', steps[0].with.script);
   const payload = {repository: {default_branch: 'master'}};
   await run({eventName: 'workflow_dispatch', ref: 'refs/heads/master', payload});
-  await run({eventName: 'pull_request_target', ref: 'refs/heads/release-branch', payload});
+  await run({eventName: 'merge_group', ref: 'refs/heads/gh-readonly-queue/master/pr-20', payload});
   for (const ref of ['refs/heads/feature', 'refs/tags/v1.2.3']) {
     await assert.rejects(run({eventName: 'workflow_dispatch', ref, payload}), /repository default branch/);
   }
@@ -567,15 +497,20 @@ test('queue caller selects one PR and grants the classifier required permissions
   const wrongBase = queue('refs/heads/gh-readonly-queue/master/pr-20');
   wrongBase.payload.merge_group.base_ref = 'refs/heads/other';
   await assert.rejects(select(wrongBase), /single native queue entry/);
-  assert.equal(await select({eventName: 'pull_request_target', payload: {pull_request: {number: 20}}}), '20');
   assert.equal(await select({eventName: 'workflow_dispatch', payload: {inputs: {pr_number: '20'}}}), '20');
   await assert.rejects(select({eventName: 'workflow_dispatch', payload: {inputs: {pr_number: '01'}}}), /canonical positive safe/);
-  const caller = yaml.load(readFileSync(join(__dirname, '../workflows/release-queue.yml'), 'utf8'));
-  assert.equal(caller.jobs['release-notes'].permissions.issues, 'write');
-  assert.equal(caller.jobs['release-notes'].permissions['pull-requests'], 'write');
-  const expression = steps.find(step => step.id === 'checkout').with.ref.replace(/^\$\{\{\s*|\s*\}\}$/g, '');
-  const checkoutRef = new Function('github', `return ${expression}`);
-  assert.equal(checkoutRef({sha: 'untrusted-queue-commit', event: {merge_group: {base_sha: 'trusted-master'}}}), 'trusted-master');
+  const caller = yaml.load(readFileSync(join(__dirname, '../workflows/label-release-notes-queue.yml'), 'utf8'));
+  assert.deepEqual(caller, {
+    name: 'Label merge queue entry',
+    on: {merge_group: {types: ['checks_requested'], branches: ['master']}},
+    permissions: {},
+    jobs: {label: {
+      uses: 'scylladb/gocql/.github/workflows/label-release-notes.yml@master',
+      permissions: {contents: 'read', issues: 'write', 'pull-requests': 'write'}
+    }}
+  });
+  assert.deepEqual(Object.keys(workflow.on), ['workflow_call', 'workflow_dispatch']);
+  assert.equal(workflow.jobs.classify.environment, 'release-notes');
   const f = fixture();
   const confirmed = await confirm(f, {...queue('refs/heads/gh-readonly-queue/master/pr-20'), repo});
   assert.ifError(confirmed.error);

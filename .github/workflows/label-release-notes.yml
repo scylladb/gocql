@@ -1,9 +1,8 @@
 name: Label support-only release changes
 
+# label-release-notes-queue.yml calls this file at master for merge queue entries.
 on:
   workflow_call:
-  pull_request_target:
-    types: [opened, synchronize, reopened, edited, closed]
   workflow_dispatch:
     inputs:
       pr_number:
@@ -26,7 +25,7 @@ jobs:
         uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
         with:
           script: |
-            let number = context.payload.pull_request?.number || context.payload.inputs?.pr_number;
+            let number = context.payload.inputs?.pr_number;
             if (context.eventName === 'merge_group') {
               const group = context.payload.merge_group;
               const match = /^refs\/heads\/gh-readonly-queue\/master\/pr-([1-9][0-9]*)(?:-[0-9a-f]+)?$/.exec(group?.head_ref);
@@ -48,6 +47,8 @@ jobs:
       cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    # Accepts only master and its merge queue branches.
+    environment: release-notes
     permissions:
       contents: read
       issues: write
@@ -73,35 +74,21 @@ jobs:
               throw new Error('Expected a canonical positive safe PR number');
             }
             const number = Number(raw);
-            if (context.eventName !== 'pull_request_target' ||
-                context.payload?.pull_request?.number !== number) {
-              const {data: pr} = await github.rest.pulls.get({
-                ...context.repo, pull_number: number
-              });
-              if (pr.number !== number) throw new Error('Target is not the requested pull request');
-            }
+            const {data: pr} = await github.rest.pulls.get({
+              ...context.repo, pull_number: number
+            });
+            if (pr.number !== number) throw new Error('Target is not the requested pull request');
             core.setOutput('confirmed-pr', 'true');
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         id: checkout
         with:
-          ref: ${{ github.event.merge_group.base_sha || github.sha }}
+          # The queue commit contains the queued PR, so never check it out.
+          ref: refs/heads/master
           persist-credentials: false
-      - name: Check trusted classifier availability
-        id: tooling
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-        run: |
-          if [[ "$EVENT_NAME" == merge_group && ! -f .github/scripts/release-notes-guard.cjs ]]; then
-            echo 'bootstrap=true' >> "$GITHUB_OUTPUT"
-          else
-            echo 'bootstrap=false' >> "$GITHUB_OUTPUT"
-          fi
       - run: npm ci --ignore-scripts --prefix .github
         id: install
-        if: success() && steps.tooling.outputs.bootstrap == 'false'
       - name: Collect verified PR file snapshot
         id: guard
-        if: success() && steps.tooling.outputs.bootstrap == 'false'
         uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
         with:
           script: |
@@ -130,7 +117,6 @@ jobs:
           LABELER_OUTCOME: ${{ steps.labeler.outcome }}
           SNAPSHOT_HASH: ${{ steps.guard.outputs.hash }}
           UNSAFE_RENAME: ${{ steps.guard.outputs.unsafe-rename }}
-          BOOTSTRAP: ${{ steps.tooling.outputs.bootstrap }}
         with:
           script: |
             // Keep cleanup independent of checkout and installed dependencies.
@@ -153,22 +139,6 @@ jobs:
             };
             let removing = false;
             try {
-              // The deployment PR cannot load new helpers from its older queue base.
-              // Keep it visible without executing code from the queue candidate.
-              if (process.env.BOOTSTRAP === 'true' && context.eventName === 'merge_group' &&
-                  process.env.TARGET_OUTCOME === 'success' && process.env.CHECKOUT_OUTCOME === 'success') {
-                removing = true;
-                await removeLabel();
-                removing = false;
-                const labels = await github.paginate(github.rest.issues.listLabelsOnIssue,
-                  {...context.repo, issue_number: number, per_page: 100});
-                if (labels.some(item => typeof item.name !== 'string' ||
-                    item.name.toLowerCase() === 'omit-from-release-notes')) {
-                  throw new Error('Could not verify visible release notes during classifier deployment');
-                }
-                core.info('Trusted queue base has no classifier helper; verified PR remains visible in release notes');
-                return;
-              }
               const unsafe = process.env.UNSAFE_RENAME === 'true';
               if ([process.env.TARGET_OUTCOME, process.env.CHECKOUT_OUTCOME,
                    process.env.INSTALL_OUTCOME, process.env.GUARD_OUTCOME].some(outcome => outcome !== 'success') ||
