@@ -1,27 +1,19 @@
 name: Build scylla-bench docker image with gocql PR
 
+# Disabled until it is redesigned. Pushing the image and starting the Jenkins job
+# are removed together with their credentials.
 on:
-  pull_request_target:
-    types: [labeled]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  # The image is a pure function of the PR head SHA, so it is built and pushed
-  # once here rather than once per matrix leg below -- both legs previously
-  # rebuilt and pushed the identical image.
   build-image:
-    if: contains(github.event.pull_request.labels.*.name, 'extended-ci')
+    if: false
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - name: Login to Docker Hub
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-
       - name: Check out the scylla-bench repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -29,61 +21,24 @@ jobs:
           repository: scylladb/scylla-bench
           path: scylla-bench
 
-      - name: Checkout GoCQL PR Repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-          repository: ${{ github.event.pull_request.head.repo.full_name }}
-          ref: ${{ github.event.pull_request.head.sha }}
-          path: gocql
-
-      - name: Build and push Scylla-bench Docker Image with gocql from PR
+      - name: Build scylla-bench Docker image with gocql from PR
+        env:
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
+          image="scylladb/gocql-extended-ci:scylla-bench-$HEAD_SHA"
+          mkdir image
           cd scylla-bench
-          GOCQL_REPO="github.com/${{ github.event.pull_request.head.repo.full_name }}" GOCQL_VERSION="${{ github.event.pull_request.head.sha }}" make build-with-custom-gocql-version
-          DOCKER_IMAGE_TAG="scylladb/gocql-extended-ci:scylla-bench-${{ github.event.pull_request.head.sha }}" DOCKER_IMAGE_LABELS="com.scylladb.gocql-version=${{ github.event.pull_request.head.sha }}" make build-sct-docker-image
-          docker push "scylladb/gocql-extended-ci:scylla-bench-${{ github.event.pull_request.head.sha }}"
+          GOCQL_REPO="github.com/$HEAD_REPO" GOCQL_VERSION="$HEAD_SHA" make build-with-custom-gocql-version
+          DOCKER_IMAGE_TAG="$image" DOCKER_IMAGE_LABELS="com.scylladb.gocql-version=$HEAD_SHA" make build-sct-docker-image
+          docker save "$image" | gzip > ../image/image.tar.gz
+          echo "$PR_NUMBER" > ../image/pr-number
 
-  trigger-longevity-large-partitions-with-network-nemesis-1h-test:
-    if: contains(github.event.pull_request.labels.*.name, 'extended-ci')
-    needs: [build-image]
-    runs-on: ubuntu-latest
-    # The Jenkins job's wait_timeout is 3h; leave room for polling around it.
-    timeout-minutes: 240
-    strategy:
-      matrix:
-        scylla-version: [ENTERPRISE-RELEASE, OSS-RELEASE]
-    steps:
-      # Pinned copy of the Makefile's GET_VERSION_VERSION/ARCH; not via make, since running the
-      # PR's Makefile under pull_request_target would execute untrusted code.
-      - name: Install get-version CLI
-        run: |
-          mkdir -p "$RUNNER_TEMP/bin"
-          curl -fsSLo /tmp/get-version.zip https://github.com/scylladb-actions/get-version/releases/download/v0.4.5/get-version_0.4.5_linux_amd64v3.zip
-          unzip -o /tmp/get-version.zip get-version -d "$RUNNER_TEMP/bin"
-          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
-
-      - name: Get scylla version
-        id: scylla-version
-        run: |
-          if [[ "${{ matrix.scylla-version }}" == "ENTERPRISE-RELEASE" ]]; then
-            echo "value=$(get-version --source dockerhub-imagetag --repo scylladb/scylla-enterprise -filters "^[0-9]{4}$.^[0-9]+$.^[0-9]+$ and LAST.LAST.LAST" | tr -d '\"')" >> $GITHUB_OUTPUT
-          elif [[ "${{ matrix.scylla-version }}" == "OSS-RELEASE" ]]; then
-            echo "value=$(get-version --source dockerhub-imagetag --repo scylladb/scylla -filters "^[0-9]$.^[0-9]+$.^[0-9]+$ and LAST.LAST.LAST" | tr -d '\"')" >> $GITHUB_OUTPUT
-          elif echo "${{ matrix.scylla-version }}" | grep -P '^[0-9\.]+'; then # If you want to run specific version do just that
-            echo "value=${{ matrix.scylla-version }}" | tee -a $GITHUB_OUTPUT
-          else
-            echo "Unknown scylla version name `${{ matrix.scylla-version }}`"
-            exit 1
-          fi
-
-      - name: Start Jenkins job
-        uses: scylladb-actions/jenkins-client@b947e07e8b588db2a8028313274992d3eda73360 # v0.2.0
+      - name: Upload the image
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          job_name: scylla-drivers/job/gocql/job/extended-ci/job/longevity-large-partitions-with-network-nemesis-1h-test
-          job_parameters: '{"email_recipients": "scylla-drivers@scylladb.com", "scylla_version": "${{ steps.scylla-version.outputs.value }}", "extra_environment_variables": "SCT_STRESS_IMAGE.scylla-bench=scylladb/gocql-extended-ci:scylla-bench-${{ github.event.pull_request.head.sha }}"}'
-          base_url: https://jenkins.scylladb.com
-          user: ${{ secrets.JENKINS_USERNAME }}
-          password: ${{ secrets.JENKINS_TOKEN }}
-          wait_timeout: 3h
-          polling_interval: 1s
+          name: scylla-bench-image
+          path: image/
+          if-no-files-found: error
+          retention-days: 7
