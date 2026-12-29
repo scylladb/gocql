@@ -1,13 +1,23 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": [
-    "config:recommended"
+    "config:recommended",
+    "helpers:pinGitHubActionDigests"
   ],
+  "commitBodyTable": true,
+  "prBodyTemplate": "{{{header}}}{{{table}}}{{{warnings}}}{{{notes}}}",
+  "prBodyColumns": ["Package", "Type", "Update", "Change", "Pending", "Release notes"],
+  "prBodyDefinitions": {"Release notes": "{{#each releases}}{{#if releaseNotes.url}}[{{{version}}}]({{{releaseNotes.url}}}) {{/if}}{{/each}}"},
   "prConcurrentLimit": 2,
   "postUpdateOptions": [
     "gomodTidy"
   ],
   "packageRules": [
+    {
+      "matchManagers": ["github-actions"],
+      "schedule": ["* * * * 6"],
+      "minimumReleaseAge": "60 days"
+    },
     {
       "matchManagers": [
         "gomod"
