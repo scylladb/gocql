@@ -28,8 +28,10 @@
 package gocql
 
 import (
+	"bytes"
 	"crypto/tls"
 	"fmt"
+	"log"
 	"math"
 	"net"
 	"reflect"
@@ -69,6 +71,26 @@ func TestNewCluster_WithHosts(t *testing.T) {
 	tests.AssertEqual(t, "cluster config hosts length", 2, len(cfg.Hosts))
 	tests.AssertEqual(t, "cluster config host 0", "addr1", cfg.Hosts[0])
 	tests.AssertEqual(t, "cluster config host 1", "addr2", cfg.Hosts[1])
+}
+
+func TestValidate_SkipMetadataLogger(t *testing.T) {
+	t.Parallel()
+
+	cfg := NewCluster("127.0.0.1")
+	cfg.DisableSkipMetadata = false
+	cfg.Logger = nil
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+
+	var output bytes.Buffer
+	cfg.Logger = log.New(&output, "", 0)
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(output.String(), "skipping result metadata") {
+		t.Fatalf("expected skip metadata warning, got %q", output.String())
+	}
 }
 
 func TestValidate_ProtoVersionRange(t *testing.T) {

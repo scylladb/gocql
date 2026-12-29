@@ -751,7 +751,7 @@ func (cfg *ClusterConfig) Validate() error {
 		// skipping is both safe and the default — so say which case is actually risky.
 		// The protocol version is negotiated per connection, long after Validate runs,
 		// so this cannot be narrowed down here.
-		cfg.Logger.Println("warning: skipping result metadata can lead to unpredictable results if columns involved in a prepared query are altered, on connections that exchange no result metadata ID (protocol v4 or lower without the SCYLLA_USE_METADATA_ID extension).")
+		cfg.logger().Println("warning: skipping result metadata can lead to unpredictable results if columns involved in a prepared query are altered, on connections that exchange no result metadata ID (protocol v4 or lower without the SCYLLA_USE_METADATA_ID extension).")
 	}
 
 	if cfg.SerialConsistency > 0 && !cfg.SerialConsistency.IsSerial() {
