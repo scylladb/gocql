@@ -55,14 +55,14 @@ jobs:
         arch: ${{ fromJSON(needs.matrix.outputs.arch) }}
       fail-fast: false
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           ref: ${{ inputs.target_commit }}
 
       # Only test-unit's .prepare-pki needs a cache here; CCM, JDK and bin/ belong
       # to the integration jobs. Linting lives in lint.yml.
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: matrix.arch == 'amd64' || github.event_name == 'workflow_dispatch'
         with:
           path: testdata/pki
@@ -70,7 +70,7 @@ jobs:
           restore-keys: |
             pki-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('testdata/pki/*.cnf', 'testdata/pki/generate_certs.sh') }}-
 
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache-dependency-path: |

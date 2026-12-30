@@ -18,7 +18,6 @@ on:
       - "docs/**"
       - .github/workflows/docs-*
       - .github/workflows/bench-tests.yml
-      - .github/workflows/extended-ci-longevity-large-partitions-with-network-nemesis-1h-test.yml
   workflow_dispatch:
   workflow_call:
     secrets:
@@ -36,30 +35,30 @@ jobs:
     env:
       SCYLLA_VERSION: LATEST
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           ref: ${{ github.sha }}
 
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.15'
 
       # Split so a Makefile edit restores pip/tools from the previous revision. sdkman has no
       # restore-keys: .prepare-java only checks it exists, so a stale restore would pin old JDKs.
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: /home/runner/.cache/pip
           key: pip-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Makefile') }}
           restore-keys: |
             pip-${{ runner.os }}-${{ runner.arch }}-
 
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: /home/runner/.sdkman
           key: sdkman-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Makefile') }}
 
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             testdata/pki
@@ -68,7 +67,7 @@ jobs:
           restore-keys: |
             tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('testdata/pki/*.cnf', 'testdata/pki/generate_certs.sh') }}-
 
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache-dependency-path: |
@@ -91,7 +90,7 @@ jobs:
       # entry: without it, coverage and the integration lane each downloaded the
       # same multi-gigabyte image into a different cache.
       - name: Pull CCM image from the cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: steps.scylla-version.outputs.value != 'NOT-FOUND'
         id: ccm-cache
         with:
@@ -104,7 +103,7 @@ jobs:
 
       - name: Save CCM ScyllaDB image into the cache
         if: steps.ccm-cache.outputs.cache-hit != 'true' && steps.scylla-version.outputs.value != 'NOT-FOUND'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.ccm/repository
           key: ccm-scylla-${{ runner.os }}-${{ runner.arch }}-${{ steps.scylla-version.outputs.value }}

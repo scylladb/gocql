@@ -32,12 +32,12 @@ jobs:
       root_tag: ${{ steps.validate.outputs.root_tag }}
       lz4_tag: ${{ steps.validate.outputs.lz4_tag }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
           ref: ${{ github.sha }}
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: false
@@ -95,7 +95,7 @@ jobs:
   pre-release-integration:
     name: Driver compatibility matrix
     needs: preflight
-    uses: scylladb/gocql-driver-matrix/.github/workflows/driver-integration-matrix.yml@master
+    uses: scylladb/gocql-driver-matrix/.github/workflows/driver-integration-matrix.yml@7e5234a1e0ba2995b02319593744684295af4bcb # master
     with:
       driver_ref: ${{ needs.preflight.outputs.resolved_sha }}
       driver_version: ${{ inputs.version }}
@@ -118,13 +118,13 @@ jobs:
     outputs:
       release_action: ${{ steps.gate.outputs.release_action }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
           ref: ${{ needs.preflight.outputs.resolved_sha }}
       - name: Restore release controller from workflow revision
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-controller
           path: ${{ runner.temp }}

@@ -8,7 +8,6 @@ on:
       - "docs/**"
       - .github/workflows/docs-*
       - .github/workflows/bench-tests.yml
-      - .github/workflows/extended-ci-longevity-large-partitions-with-network-nemesis-1h-test.yml
 
 permissions:
   contents: read
