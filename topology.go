@@ -160,8 +160,12 @@ func (s *simpleStrategy) replicaMap(tokenRing *tokenRing) tokenRingReplicas {
 	tokens := tokenRing.tokens
 	ring := make(tokenRingReplicas, len(tokens))
 
+	// The replica list can never hold more than one entry per token, so cap the
+	// capacity to avoid over-allocating (or panicking) on an oversized rf.
+	capacity := min(s.rf, len(tokens))
+
 	for i, th := range tokens {
-		replicas := make([]*HostInfo, 0, s.rf)
+		replicas := make([]*HostInfo, 0, capacity)
 		seen := make(map[*HostInfo]bool)
 
 		for j := 0; j < len(tokens) && len(replicas) < s.rf; j++ {
