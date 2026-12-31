@@ -297,6 +297,64 @@ func TestHostConnPoolNotifierDuringClose(t *testing.T) {
 	}
 }
 
+// fillingStopped holds pool.mu while it calls picker Size. If the picker held
+// its own mutex while closing a connection whose transport close fails, the
+// resulting HandleError would wait for pool.mu and the two would deadlock.
+func TestHostConnPoolFillingStoppedDuringClose(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	closeEntered, releaseClose := make(chan struct{}), make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseClose) }) }
+	defer release()
+	sizeEntered := make(chan struct{})
+	pool := &hostConnPool{host: &HostInfo{}, logger: nopLogger{}}
+	picker := newDefaultConnPicker(1)
+	connCtx, connCancel := context.WithCancel(context.Background())
+	defer connCancel()
+	conn := &Conn{
+		r:            poolNotifierCloseConn{entered: closeEntered, release: releaseClose},
+		errorHandler: pool,
+		ctx:          connCtx,
+		cancel:       connCancel,
+		logger:       nopLogger{},
+	}
+	if err := picker.Put(conn); err != nil {
+		t.Fatal(err)
+	}
+	pool.connPicker = poolNotifierClosePicker{ConnPicker: picker, entered: sizeEntered, stop: ctx.Done()}
+	closeDone := make(chan struct{})
+	go func() { pool.Close(); close(closeDone) }()
+	select {
+	case <-closeEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close did not reach the connection transport")
+	}
+	stoppedDone := make(chan struct{})
+	go func() { pool.fillingStopped(nil); close(stoppedDone) }()
+	select {
+	case <-sizeEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("fillingStopped did not reach picker Size")
+	}
+	// fillingStopped now holds pool.mu and is in Size. The failing transport
+	// close calls HandleError, which must not be stuck behind it.
+	release()
+	select {
+	case <-closeDone:
+	case <-time.After(2 * time.Second):
+		t.Error("Close deadlocked with fillingStopped")
+		cancel()
+		<-closeDone
+	}
+	select {
+	case <-stoppedDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("fillingStopped did not finish after Close")
+	}
+}
+
 // TestHostConnPoolConnectClosedPoolDoesNotDeadlock verifies that connect's
 // already-closed-pool path does not close a connection while holding pool.mu.
 func TestHostConnPoolConnectClosedPoolDoesNotDeadlock(t *testing.T) {
