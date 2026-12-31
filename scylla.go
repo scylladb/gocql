@@ -174,7 +174,7 @@ func newRateLimitExt(supported map[string][]string, logger StdLogger) *rateLimit
 	if v, found := supported[rateLimitError]; found {
 		for i := range v {
 			splitVal := strings.Split(v[i], "=")
-			if splitVal[0] == rateLimitErrorCode {
+			if len(splitVal) > 1 && splitVal[0] == rateLimitErrorCode {
 				var (
 					err       error
 					errorCode int
@@ -228,7 +228,7 @@ func newLwtAddMetaMarkExt(supported map[string][]string, logger StdLogger) *lwtA
 	if v, found := supported[lwtAddMetadataMarkKey]; found {
 		for i := range v {
 			splitVal := strings.Split(v[i], "=")
-			if splitVal[0] == lwtOptMetaBitMaskKey {
+			if len(splitVal) > 1 && splitVal[0] == lwtOptMetaBitMaskKey {
 				var (
 					err     error
 					bitMask int
@@ -313,21 +313,21 @@ func parseSupported(supported map[string][]string, logger StdLogger) ScyllaConne
 		err error
 	)
 
-	if s, ok := supported[scyllaShard]; ok {
+	if s := supported[scyllaShard]; len(s) > 0 {
 		if si.shard, err = strconv.Atoi(s[0]); err != nil {
 			if debug.Enabled {
 				logger.Printf("scylla: failed to parse %s value %v: %s", scyllaShard, s, err)
 			}
 		}
 	}
-	if s, ok := supported[scyllaNrShards]; ok {
+	if s := supported[scyllaNrShards]; len(s) > 0 {
 		if si.nrShards, err = strconv.Atoi(s[0]); err != nil {
 			if debug.Enabled {
 				logger.Printf("scylla: failed to parse %s value %v: %s", scyllaNrShards, s, err)
 			}
 		}
 	}
-	if s, ok := supported[scyllaShardingIgnoreMSB]; ok {
+	if s := supported[scyllaShardingIgnoreMSB]; len(s) > 0 {
 		if si.msbIgnore, err = strconv.ParseUint(s[0], 10, 64); err != nil {
 			if debug.Enabled {
 				logger.Printf("scylla: failed to parse %s value %v: %s", scyllaShardingIgnoreMSB, s, err)
@@ -335,13 +335,13 @@ func parseSupported(supported map[string][]string, logger StdLogger) ScyllaConne
 		}
 	}
 
-	if s, ok := supported[scyllaPartitioner]; ok {
+	if s := supported[scyllaPartitioner]; len(s) > 0 {
 		si.partitioner = s[0]
 	}
-	if s, ok := supported[scyllaShardingAlgorithm]; ok {
+	if s := supported[scyllaShardingAlgorithm]; len(s) > 0 {
 		si.shardingAlgorithm = s[0]
 	}
-	if s, ok := supported[scyllaShardAwarePort]; ok {
+	if s := supported[scyllaShardAwarePort]; len(s) > 0 {
 		if shardAwarePort, err := strconv.ParseUint(s[0], 10, 16); err != nil {
 			if debug.Enabled {
 				logger.Printf("scylla: failed to parse %s value %v: %s", scyllaShardAwarePort, s, err)
@@ -350,7 +350,7 @@ func parseSupported(supported map[string][]string, logger StdLogger) ScyllaConne
 			si.shardAwarePort = uint16(shardAwarePort)
 		}
 	}
-	if s, ok := supported[scyllaShardAwarePortSSL]; ok {
+	if s := supported[scyllaShardAwarePortSSL]; len(s) > 0 {
 		if shardAwarePortTLS, err := strconv.ParseUint(s[0], 10, 16); err != nil {
 			if debug.Enabled {
 				logger.Printf("scylla: failed to parse %s value %v: %s", scyllaShardAwarePortSSL, s, err)

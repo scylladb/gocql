@@ -1000,3 +1000,40 @@ func TestScyllaDialerDialShardSkipsMissingShardAwarePort(t *testing.T) {
 		})
 	}
 }
+
+// A SUPPORTED frame may carry an empty list for a key, or an extension option
+// without a value. Neither must panic the handshake.
+func TestParseSupportedMalformedValues(t *testing.T) {
+	t.Parallel()
+
+	for _, key := range []string{
+		"SCYLLA_SHARD",
+		"SCYLLA_NR_SHARDS",
+		"SCYLLA_PARTITIONER",
+		"SCYLLA_SHARDING_ALGORITHM",
+		"SCYLLA_SHARDING_IGNORE_MSB",
+		"SCYLLA_SHARD_AWARE_PORT",
+		"SCYLLA_SHARD_AWARE_PORT_SSL",
+	} {
+		t.Run(key, func(t *testing.T) {
+			t.Parallel()
+			assert.NotPanics(t, func() {
+				parseSupported(map[string][]string{key: {}}, &testLogger{})
+			})
+		})
+	}
+
+	t.Run("extension options without a value", func(t *testing.T) {
+		t.Parallel()
+		supported := map[string][]string{
+			lwtAddMetadataMarkKey: {"LWT_OPTIMIZATION_META_BIT_MASK", "LWT_OPTIMIZATION_META_BIT_MASK=8"},
+			rateLimitError:        {"ERROR_CODE"},
+		}
+		var got ScyllaConnectionFeatures
+		assert.NotPanics(t, func() {
+			got = parseSupported(supported, &testLogger{})
+		})
+		assert.Equal(t, 8, got.lwtFlagMask)
+		assert.Equal(t, 0, got.rateLimitErrorCode)
+	})
+}
