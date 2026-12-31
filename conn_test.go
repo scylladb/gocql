@@ -226,7 +226,7 @@ func newTestSession(proto frm.ProtoVersion, addresses ...string) (*Session, erro
 var _ DNSResolver = brokenDNSResolver{}
 
 func TestDNSLookupConnected(t *testing.T) {
-	log := &testLogger{}
+	log := &recordingLogger{}
 
 	// Override the default DNS resolver and restore at the end
 
@@ -244,10 +244,12 @@ func TestDNSLookupConnected(t *testing.T) {
 
 	// CreateSession() should attempt to resolve the DNS name "cassandraX.invalid"
 	// and fail, but continue to connect via 127.0.0.1
-	_, err := cluster.CreateSession()
+	session, err := cluster.CreateSession()
 	if err != nil {
 		t.Fatal("CreateSession() should have connected")
 	}
+
+	defer session.Close()
 
 	if !strings.Contains(log.String(), "failed to resolve endpoint") {
 		t.Fatalf("Expected to receive 'failed to resolve endpoint' log message  - got '%s' instead", log.String())
@@ -255,7 +257,7 @@ func TestDNSLookupConnected(t *testing.T) {
 }
 
 func TestDNSLookupError(t *testing.T) {
-	log := &testLogger{}
+	log := &recordingLogger{}
 
 	// Override the default DNS resolver and restore at the end
 	hosts := []string{"cassandra1.invalid", "cassandra2.invalid"}
@@ -291,7 +293,7 @@ func TestDNSLookupError(t *testing.T) {
 
 func TestStartupTimeout(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
-	log := &testLogger{}
+	log := &recordingLogger{}
 
 	srv := NewTestServer(t, defaultProto, ctx)
 	defer srv.Stop()
@@ -461,7 +463,7 @@ func TestQueryRetry(t *testing.T) {
 }
 
 func TestQueryMultinodeWithMetrics(t *testing.T) {
-	log := &testLogger{}
+	log := &recordingLogger{}
 	defer func() {
 		os.Stdout.WriteString(log.String())
 	}()
@@ -539,7 +541,7 @@ func (t *testRetryPolicy) GetRetryType(err error) RetryType {
 }
 
 func TestSpeculativeExecution(t *testing.T) {
-	log := &testLogger{}
+	log := &recordingLogger{}
 	defer func() {
 		os.Stdout.WriteString(log.String())
 	}()

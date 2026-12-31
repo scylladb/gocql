@@ -116,7 +116,18 @@ type ClusterConfig struct {
 	ConvictionPolicy ConvictionPolicy
 	// Default reconnection policy to use for reconnecting before trying to mark host as down.
 	ReconnectionPolicy ReconnectionPolicy
-	// A reconnection policy to use for reconnecting when connecting to the cluster first time.
+	// InitialReconnectionPolicy governs protocol discovery, control-connection
+	// setup and initial host-pool connections. Subsequent pool refills use
+	// ReconnectionPolicy instead.
+	// If the policy implements GetMaxWaitTime() time.Duration, session creation
+	// waits that long for all initial host attempts, then returns once any host
+	// is usable. Without that method it waits for every initial host attempt.
+	// Bounded waiting supports built-in round-robin, DC-aware, rack-aware and
+	// token-aware policies with these fallbacks. Other host policies wait for every initial attempt.
+	// An explicit ReadyPolicy on HostSelectionPolicy controls readiness instead.
+	// PoolReadinessPolicy adds a required custom condition on pool connection
+	// counts. If a ReadyPolicy is also present, both conditions must be met.
+	// Default: BoundedInitialReconnectionPolicy with one attempt and a one-second wait.
 	InitialReconnectionPolicy ReconnectionPolicy
 	WarningsHandlerBuilder    WarningHandlerBuilder
 	// SslOpts configures TLS use when HostDialer is not set.
@@ -213,7 +224,7 @@ type ClusterConfig struct {
 	// ConnectTimeout is applied to the connection setup queries independently.
 	// ConnectTimeout also limits the duration of dialing a new TCP connection
 	// in case there is no Dialer nor HostDialer configured.
-	// ConnectTimeout has a default value of 11 seconds.
+	// ConnectTimeout has a default value of 60 seconds.
 	ConnectTimeout time.Duration
 	// Port used when dialing.
 	//
@@ -235,7 +246,8 @@ type ClusterConfig struct {
 	// gocql will always try to get 1 connection on each host pool
 	// during session initialization AND it will attempt
 	// to fill each pool afterward asynchronously if NumConns > 1.
-	// Notice: There is no guarantee that pool filling will be finished in the initialization phase.
+	// By default there is no guarantee that pool filling finishes during initialization.
+	// Use PoolReadinessPolicy to require a particular number of connections before returning.
 	// Also, it describes a maximum number of connections at the same time.
 	// Default: 2
 	NumConns int
@@ -464,14 +476,17 @@ func NewCluster(hosts ...string) *ClusterConfig {
 		ReconnectInterval:             60 * time.Second,
 		ConvictionPolicy:              &SimpleConvictionPolicy{},
 		ReconnectionPolicy:            &ConstantReconnectionPolicy{MaxRetries: 3, Interval: 1 * time.Second},
-		InitialReconnectionPolicy:     &NoReconnectionPolicy{},
-		SocketKeepalive:               15 * time.Second,
-		WriteCoalesceWaitTime:         200 * time.Microsecond,
-		MetadataSchemaRequestTimeout:  60 * time.Second,
-		DisableSkipMetadata:           true,
-		WarningsHandlerBuilder:        DefaultWarningHandlerBuilder,
-		Logger:                        logger,
-		DNSResolver:                   defaultDnsResolver,
+		InitialReconnectionPolicy: &BoundedInitialReconnectionPolicy{
+			ReconnectionPolicy: &NoReconnectionPolicy{},
+			MaxWaitTime:        time.Second,
+		},
+		SocketKeepalive:              15 * time.Second,
+		WriteCoalesceWaitTime:        200 * time.Microsecond,
+		MetadataSchemaRequestTimeout: 60 * time.Second,
+		DisableSkipMetadata:          true,
+		WarningsHandlerBuilder:       DefaultWarningHandlerBuilder,
+		Logger:                       logger,
+		DNSResolver:                  defaultDnsResolver,
 		EventBusConfig: eventbus.EventBusConfig{
 			InputEventsQueueSize: 10240,
 		},
@@ -625,6 +640,17 @@ func (cfg *ClusterConfig) Validate() error {
 
 	if cfg.InitialReconnectionPolicy.GetMaxRetries() <= 0 {
 		return errors.New("InitialReconnectionPolicy.GetMaxRetries must return a positive number")
+	}
+	if policy, ok := cfg.InitialReconnectionPolicy.(initialPoolReadinessPolicy); ok {
+		if policy.GetPoolReadiness() == nil {
+			return errors.New("InitialReconnectionPolicy.GetPoolReadiness must not return nil")
+		}
+		if policy.GetTimeout() <= 0 {
+			return errors.New("InitialReconnectionPolicy.GetTimeout must be positive")
+		}
+	}
+	if policy, ok := cfg.InitialReconnectionPolicy.(interface{ GetMaxWaitTime() time.Duration }); ok && policy.GetMaxWaitTime() < 0 {
+		return errors.New("InitialReconnectionPolicy.GetMaxWaitTime must not be negative")
 	}
 
 	if cfg.ReconnectionPolicy == nil {
