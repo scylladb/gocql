@@ -717,6 +717,31 @@ func TestMarshalNil(t *testing.T) {
 	}
 }
 
+func TestUnmarshalBytesIntoInterface(t *testing.T) {
+	t.Parallel()
+
+	type empty interface{}
+	for _, typ := range []Type{TypeBlob, TypeText, TypeVarchar} {
+		t.Run(typ.String(), func(t *testing.T) {
+			info := NewNativeType(protoVersion4, typ)
+			data := []byte("hello")
+
+			var unsupported fmt.Stringer
+			if err := Unmarshal(info, data, &unsupported); err == nil {
+				t.Fatal("expected an error decoding into fmt.Stringer")
+			}
+
+			var dst empty
+			if err := Unmarshal(info, data, &dst); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(dst, data) {
+				t.Fatalf("got %#v, want %#v", dst, data)
+			}
+		})
+	}
+}
+
 func TestUnmarshalInetCopyBytes(t *testing.T) {
 	t.Parallel()
 

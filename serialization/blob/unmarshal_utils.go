@@ -71,6 +71,9 @@ func DecReflect(p []byte, v reflect.Value) error {
 		}
 		v.SetBytes(decBytes(p))
 	case reflect.Interface:
+		if v.Type().NumMethod() != 0 {
+			return fmt.Errorf("failed to unmarshal blob: cannot assign []byte to %s", v.Type())
+		}
 		v.Set(reflect.ValueOf(decBytes(p)))
 	default:
 		return fmt.Errorf("failed to unmarshal blob: unsupported value type (%T)(%[1]v), supported types: ~string, ~[]byte", v.Interface())
