@@ -793,7 +793,7 @@ func TestUnmarshalVectorAcceptsWellFormedPayloads(t *testing.T) {
 }
 
 // TestVectorElemMinSize covers the floor the dimension bound divides by. The
-// nested rows are the ones vectorFixedElemSize cannot answer: a vector carries no
+// nested rows are the ones fixedElemSize cannot answer: a vector carries no
 // fixed size of its own, and its element's floor includes the length prefix the
 // outer vector writes for a variable-length element.
 func TestVectorElemMinSize(t *testing.T) {
@@ -990,5 +990,49 @@ func TestUnmarshalVectorTextLengthsRoundTrip(t *testing.T) {
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("got %q, want %q", got, want)
 		}
+	}
+}
+
+// date, time and counter have a fixed size in collections but carry a vint length
+// prefix inside a vector, so a vector of empty elements is as short as one byte per
+// dimension. The payload bound must not assume the collection size.
+func TestUnmarshalVectorEmptyElementsOfVectorVariableLengthTypes(t *testing.T) {
+	for _, typ := range []Type{TypeDate, TypeTime, TypeCounter} {
+		t.Run(typ.String(), func(t *testing.T) {
+			info := VectorType{
+				NativeType: NativeType{proto: protoVersion4, typ: TypeCustom},
+				SubType:    NativeType{proto: protoVersion4, typ: typ},
+				Dimensions: 3,
+			}
+			var out []int64
+			if typ == TypeDate {
+				var dates []int32
+				if err := unmarshalVector(info, []byte{0, 0, 0}, &dates); err != nil {
+					t.Fatalf("three empty elements rejected: %v", err)
+				}
+				return
+			}
+			if err := unmarshalVector(info, []byte{0, 0, 0}, &out); err != nil {
+				t.Fatalf("three empty elements rejected: %v", err)
+			}
+		})
+	}
+}
+
+// counter has a fixed collection size but is variable-length inside a vector, so
+// each element must carry a vint length prefix.
+func TestMarshalVectorCounterHasLengthPrefixes(t *testing.T) {
+	info := VectorType{
+		NativeType: NativeType{proto: protoVersion4, typ: TypeCustom},
+		SubType:    NativeType{proto: protoVersion4, typ: TypeCounter},
+		Dimensions: 2,
+	}
+	data, err := marshalVector(info, []int64{1, 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []byte{8, 0, 0, 0, 0, 0, 0, 0, 1, 8, 0, 0, 0, 0, 0, 0, 0, 2}
+	if !bytes.Equal(data, want) {
+		t.Fatalf("got %x, want %x", data, want)
 	}
 }
