@@ -8,15 +8,15 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/gocql/gocql/internal/yaml"
+	yaml "go.yaml.in/yaml/v4"
 )
 
 type releaseWorkflow struct {
 	Name        string
-	On          map[string]any `json:"on"`
+	On          map[string]any `yaml:"on"`
 	Permissions map[string]string
 	Concurrency struct {
-		Cancel bool `json:"cancel-in-progress"`
+		Cancel bool `yaml:"cancel-in-progress"`
 		Queue  string
 	}
 	Jobs map[string]struct {
