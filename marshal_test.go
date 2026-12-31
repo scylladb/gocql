@@ -717,6 +717,29 @@ func TestMarshalNil(t *testing.T) {
 	}
 }
 
+func TestMarshalMapBackedCollections(t *testing.T) {
+	t.Parallel()
+
+	for _, typ := range []Type{TypeList, TypeSet} {
+		info := CollectionType{
+			NativeType: NativeType{proto: protoVersion4, typ: typ},
+			Elem:       NativeType{proto: protoVersion4, typ: TypeVarchar},
+		}
+
+		data, err := Marshal(info, map[string]struct{}(nil))
+		if err != nil || data != nil {
+			t.Errorf("Marshal(%v, nil map) = %x, %v; want CQL null", typ, data, err)
+		}
+		data, err = Marshal(info, map[string]struct{}{})
+		if err != nil || !bytes.Equal(data, []byte{0, 0, 0, 0}) {
+			t.Errorf("Marshal(%v, empty map) = %x, %v; want a zero count", typ, data, err)
+		}
+		if _, err := Marshal(info, map[string]int(nil)); err == nil {
+			t.Errorf("Marshal(%v, nil map[string]int) succeeded, want an error", typ)
+		}
+	}
+}
+
 func TestUnmarshalInetCopyBytes(t *testing.T) {
 	t.Parallel()
 
