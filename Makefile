@@ -380,6 +380,7 @@ test-integration-scylla: scylla-start
 test-unit: .prepare-pki
 	@echo "Run unit tests"
 	bash ci/resolve-scylla-ccm-version_test.sh
+	bash ci/install-ccm_test.sh
 	# Keep the test cache so setup-go's restored GOCACHE skips unchanged tests;
 	# GOCQL_CLEAN_TESTCACHE=1 wipes it.
 ifneq ($(GOCQL_CLEAN_TESTCACHE),)
@@ -650,7 +651,7 @@ install-java:
 
 install-cassandra-ccm:
 	@echo "Install CCM ${CCM_CASSANDRA_VERSION}"
-	pip install "git+https://${CCM_CASSANDRA_REPO}.git@${CCM_CASSANDRA_VERSION}"
+	bash ci/install-ccm.sh "git+https://${CCM_CASSANDRA_REPO}.git@${CCM_CASSANDRA_VERSION}"
 	mkdir ${CCM_CONFIG_DIR} 2>/dev/null || true
 	echo CASSANDRA > ${CCM_CONFIG_DIR}/ccm-type
 	echo ${CCM_CASSANDRA_VERSION} > ${CCM_CONFIG_DIR}/ccm-version
@@ -664,7 +665,7 @@ install-cassandra-ccm:
 
 install-scylla-ccm:
 	@echo "Installing Scylla CCM ${CCM_SCYLLA_VERSION}"
-	pip install "git+https://${CCM_SCYLLA_REPO}.git@${CCM_SCYLLA_VERSION}"
+	bash ci/install-ccm.sh "git+https://${CCM_SCYLLA_REPO}.git@${CCM_SCYLLA_VERSION}"
 	mkdir ${CCM_CONFIG_DIR} 2>/dev/null || true
 	echo SCYLLA > ${CCM_CONFIG_DIR}/ccm-type
 	echo ${CCM_SCYLLA_VERSION} > ${CCM_CONFIG_DIR}/ccm-version
