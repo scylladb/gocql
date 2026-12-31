@@ -433,6 +433,21 @@ func TestPagingWithAllowFiltering(t *testing.T) {
 		}
 	})
 
+	t.Run("FirstMatch", func(t *testing.T) {
+		// In descending order the first rows do not match the filter, so
+		// the server can return empty pages before the first matching row.
+		const want = totalExpectedResults - 1
+		var c1, f1 int
+		require.NoError(t, session.Query(paginatedSelect).PageSize(pageSize).Scan(&c1, &f1))
+		require.Equal(t, want, c1)
+		require.Equal(t, want, f1)
+
+		row := make(map[string]any)
+		require.NoError(t, session.Query(paginatedSelect).PageSize(pageSize).MapScan(row))
+		require.Equal(t, want, row["c1"])
+		require.Equal(t, want, row["f1"])
+	})
+
 	t.Run("AutoPagination", func(t *testing.T) {
 		for _, c := range []Consistency{One, Quorum} {
 			t.Run(c.String(), func(t *testing.T) {

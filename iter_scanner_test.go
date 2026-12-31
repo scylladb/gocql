@@ -232,3 +232,55 @@ func TestRowDataColumnNamesAcrossSamePageTurn(t *testing.T) {
 		t.Fatalf("got %v, want %v", got, want)
 	}
 }
+
+// A filtered query can return multiple empty pages before the first match.
+func TestQueryScanEmptyPages(t *testing.T) {
+	query := func(last *Iter) *Query {
+		q := newWarningTestQuery()
+		pages := 0
+		q.conn = &pagingTestConn{
+			executeQueryFunc: func(_ context.Context, qry *Query) *Iter {
+				pages++
+				if pages <= 2 {
+					return &Iter{next: newNextIter(qry, 0)}
+				}
+				return last
+			},
+		}
+		return q
+	}
+	row := func() *Iter {
+		return &Iter{
+			meta: resultMetadata{
+				columns:        []ColumnInfo{{Name: "v", TypeInfo: NativeType{typ: TypeVarchar, proto: 4}}},
+				actualColCount: 1,
+			},
+			numRows: 1,
+			framer:  &mock.MockFramer{Data: [][]byte{[]byte("match")}},
+		}
+	}
+
+	t.Run("Scan", func(t *testing.T) {
+		var got string
+		if err := query(row()).Scan(&got); err != nil || got != "match" {
+			t.Fatalf("Scan = %q, %v; want match, nil", got, err)
+		}
+	})
+	t.Run("MapScan", func(t *testing.T) {
+		got := make(map[string]any)
+		if err := query(row()).MapScan(got); err != nil || got["v"] != "match" {
+			t.Fatalf("MapScan = %v, %v; want v=match, nil", got, err)
+		}
+	})
+	t.Run("Exhausted", func(t *testing.T) {
+		var got string
+		if err := query(&Iter{}).Scan(&got); err != ErrNotFound {
+			t.Fatalf("Scan = %v, want ErrNotFound", err)
+		}
+	})
+	t.Run("PageError", func(t *testing.T) {
+		if err := query(&Iter{err: context.Canceled}).MapScan(make(map[string]any)); err != context.Canceled {
+			t.Fatalf("MapScan = %v, want context.Canceled", err)
+		}
+	})
+}

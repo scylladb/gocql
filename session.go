@@ -3199,14 +3199,15 @@ func (iter *Iter) WillSwitchPage() bool {
 	return iter.pos >= iter.numRows && iter.next != nil
 }
 
-// checkErrAndNotFound handle error and NotFound in one method.
+// checkErrAndNotFound skips empty pages before a single-row scan.
 func (iter *Iter) checkErrAndNotFound() error {
-	if iter.err != nil {
-		return iter.err
-	} else if iter.numRows == 0 {
-		return ErrNotFound
+	for iter.err == nil && iter.numRows == 0 {
+		if iter.next == nil {
+			return ErrNotFound
+		}
+		iter.fetchNextPage()
 	}
-	return nil
+	return iter.err
 }
 
 // PageState return the current paging state for a query which can be used for
