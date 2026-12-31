@@ -33,6 +33,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -138,6 +139,18 @@ type SslOptions struct {
 	// in a future version. You should ensure your certificate chains are properly configured
 	// and avoid using this option.
 	DisableStrictCertificateValidation bool
+	// PQCEnforced restricts TLS to version 1.3 with hybrid post-quantum
+	// (ML-KEM) key exchange only, overriding Config.MinVersion and
+	// Config.CurvePreferences. The handshake then fails with a server that
+	// does not offer ML-KEM, such as ScyllaDB without scylladb/scylladb#34287.
+	// If Config.CurvePreferences already lists some of the ML-KEM key exchanges,
+	// only those are kept. A connection from a custom HostDialer that is not
+	// TLS, or that negotiated classical key exchange, is closed and the dial fails,
+	// so such a dialer must restrict its own tls.Config.CurvePreferences the same way.
+	//
+	// When false (default), Go already offers the ML-KEM key exchanges unless
+	// Config.CurvePreferences is set, and falls back to classical key exchange.
+	PQCEnforced bool
 }
 
 type ConnConfig struct {
@@ -155,6 +168,7 @@ type ConnConfig struct {
 	ProtoVersion    int
 	Keepalive       time.Duration
 	disableCoalesce bool
+	pqcEnforced     bool // SslOptions.PQCEnforced, fixed at session creation like tlsConfig
 	// isControlConn marks the connection used by the control connection, which is
 	// the only one reporting the driver configuration on startup.
 	isControlConn bool
@@ -441,6 +455,28 @@ func (s *Session) dialShard(ctx context.Context, host *HostInfo, connConfig *Con
 	return conn, err
 }
 
+// checkPQCKeyExchange returns an error unless conn is a TLS connection that
+// negotiated one of the allowed key exchanges. It catches a custom
+// HostDialer that ignores SslOptions.PQCEnforced, and completes a handshake
+// such a dialer left for the first read or write.
+func checkPQCKeyExchange(ctx context.Context, conn net.Conn, allowed []tls.CurveID) error {
+	tconn, ok := conn.(interface{ ConnectionState() tls.ConnectionState })
+	if !ok {
+		return fmt.Errorf("gocql: SslOptions.PQCEnforced is set, but connection to %s is not a crypto/tls connection", conn.RemoteAddr())
+	}
+	state := tconn.ConnectionState()
+	if hs, ok := conn.(interface{ HandshakeContext(context.Context) error }); ok && !state.HandshakeComplete {
+		if err := hs.HandshakeContext(ctx); err != nil {
+			return err
+		}
+		state = tconn.ConnectionState()
+	}
+	if !slices.Contains(allowed, state.CurveID) {
+		return fmt.Errorf("gocql: SslOptions.PQCEnforced is set, but TLS connection to %s uses key exchange %v, not one of %v", conn.RemoteAddr(), state.CurveID, allowed)
+	}
+	return nil
+}
+
 // dialWithoutObserver establishes connection to a Cassandra node.
 //
 // dialWithoutObserver does not notify the connection observer, so you most probably want to call dial() instead.
@@ -468,6 +504,24 @@ func (s *Session) dialWithoutObserver(ctx context.Context, host *HostInfo, cfg *
 
 	if err != nil {
 		return nil, err
+	}
+	if cfg.pqcEnforced {
+		// The narrowed list from setupTLSConfig, which a custom HostDialer may not use.
+		allowed := pqcCurvePreferences
+		if cfg.tlsConfig != nil && len(cfg.tlsConfig.CurvePreferences) > 0 {
+			allowed = cfg.tlsConfig.CurvePreferences
+		}
+		// Bound a handshake the dialer left for later, as Conn.init would have.
+		hctx, hcancel := ctx, context.CancelFunc(func() {})
+		if cfg.ConnectTimeout > 0 {
+			hctx, hcancel = context.WithTimeout(ctx, cfg.ConnectTimeout)
+		}
+		err := checkPQCKeyExchange(hctx, dialedHost.Conn, allowed)
+		hcancel()
+		if err != nil {
+			dialedHost.Conn.Close()
+			return nil, err
+		}
 	}
 
 	ctx, cancel := context.WithCancel(ctx)

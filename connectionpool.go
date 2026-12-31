@@ -99,6 +99,7 @@ func connConfig(cfg *ClusterConfig) (*ConnConfig, error) {
 		Keepalive:      cfg.SocketKeepalive,
 		Logger:         cfg.logger(),
 		tlsConfig:      cfg.getActualTLSConfig(),
+		pqcEnforced:    cfg.SslOpts != nil && cfg.SslOpts.PQCEnforced,
 	}, nil
 }
 

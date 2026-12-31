@@ -122,6 +122,11 @@
 //	}
 //	defer session.Close()
 //
+// Post-quantum key exchange: unless Config.CurvePreferences is set, Go offers the hybrid
+// ML-KEM key exchanges and falls back to classical ones if the server lacks them.
+// Set SslOptions.PQCEnforced to require TLS 1.3 with ML-KEM key exchange: the handshake then
+// fails against a server without it, such as ScyllaDB before scylladb/scylladb#34287.
+//
 // # Data-center awareness and query routing
 //
 // To route queries to local DC first, use DCAwareRoundRobinPolicy. For example, if the datacenter you
