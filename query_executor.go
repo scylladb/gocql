@@ -339,21 +339,9 @@ func (q *queryExecutor) do(ctx context.Context, qry ExecutableQuery, metrics *qu
 			retry = RetryType(255) // Don't enforce retry and get it from retry policy
 		}
 
-		potentiallyExecuted = potentiallyExecuted || isPotentiallyExecutedServerError(iter.err)
-
-		var qErr *QueryError
-		if errors.As(iter.err, &qErr) {
-			potentiallyExecuted = potentiallyExecuted || qErr.PotentiallyExecuted()
-			qErr.potentiallyExecuted = potentiallyExecuted
-			qErr.isIdempotent = qry.IsIdempotent()
-			iter.err = qErr
-		} else {
-			iter.err = &QueryError{
-				err:                 iter.err,
-				potentiallyExecuted: potentiallyExecuted,
-				isIdempotent:        qry.IsIdempotent(),
-			}
-		}
+		qErr := queryErrorForRetry(iter.err, potentiallyExecuted, qry.IsIdempotent())
+		potentiallyExecuted = qErr.PotentiallyExecuted()
+		iter.err = qErr
 		return iter, retry
 	}
 
@@ -411,6 +399,20 @@ func (q *queryExecutor) do(ctx context.Context, qry ExecutableQuery, metrics *qu
 		return &Iter{err: lastErr}, attemptedConsistency
 	}
 	return &Iter{err: ErrNoConnections}, attemptedConsistency
+}
+
+// queryErrorForRetry carries execution uncertainty across attempts and tells
+// the policy whether replaying this query is safe.
+func queryErrorForRetry(err error, potentiallyExecuted, idempotent bool) *QueryError {
+	qErr := QueryError{err: err}
+	var existing *QueryError
+	if errors.As(err, &existing) {
+		// A failed prepare can share the same error between concurrent queries.
+		qErr = *existing
+	}
+	qErr.potentiallyExecuted = potentiallyExecuted || qErr.potentiallyExecuted || isPotentiallyExecutedServerError(err)
+	qErr.isIdempotent = idempotent
+	return &qErr
 }
 
 // isPotentiallyExecutedServerError reports whether err is a server response
