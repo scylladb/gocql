@@ -14,12 +14,6 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  release-notes:
-    uses: ./.github/workflows/label-release-notes.yml
-    permissions:
-      contents: read
-      pull-requests: write
-
   candidate:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -89,7 +83,7 @@ jobs:
 
   gate:
     name: Release queue validation
-    needs: [candidate, lint, build, integration, coverage, release-checks, release-notes]
+    needs: [candidate, lint, build, integration, coverage, release-checks]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -103,11 +97,9 @@ jobs:
           INTEGRATION: ${{ needs.integration.result }}
           COVERAGE: ${{ needs.coverage.result }}
           RELEASE_CHECKS: ${{ needs.release-checks.result }}
-          RELEASE_NOTES: ${{ needs.release-notes.result }}
         run: |
           test "$CANDIDATE" = success
           test "$COVERAGE" = success
-          test "$RELEASE_NOTES" = success
           if [ "$RELEASE" = true ]; then
             test "$RELEASE_CHECKS" = success
           else

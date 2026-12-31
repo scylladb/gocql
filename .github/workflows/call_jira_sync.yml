@@ -15,5 +15,12 @@ jobs:
     uses: scylladb/github-automation/.github/workflows/main_pr_events_jira_sync.yml@2410a588eb604bcec7d8cb69e7f9adf23550ddff # main
     with:
       caller_action: ${{ github.event.action }}
+    # The Jira secret is only for workflow code from master. The omission marker
+    # controls GitHub release notes, not Jira metadata. GitHub expressions compare
+    # whole string names without case sensitivity.
+    if: >-
+      github.ref == 'refs/heads/master' &&
+      ((github.event.action != 'labeled' && github.event.action != 'unlabeled') ||
+      github.event.label.name != 'omit-from-release-notes')
     secrets:
       caller_jira_auth: ${{ secrets.USER_AND_KEY_FOR_JIRA_AUTOMATION }}

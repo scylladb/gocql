@@ -163,3 +163,31 @@ must exist before this pin changes; the next root release carries that pin.
 Ruleset disablement is never a release shortcut. Any break-glass change requires
 explicit repository-owner approval in a public tracking issue, with reason,
 actor, tag patterns and time window, preserved audit logs and prompt restoration.
+
+## Release-note classification
+
+The publish command uses GitHub's generated notes, which read `.github/release.yml` and omit PRs labeled `omit-from-release-notes`. **Label support-only release changes** runs pinned `actions/labeler` for each merge queue entry, called by **Label merge queue entry**, and on manual dispatch. It does not run on PR events. Without a merge queue, only manual runs apply the label. Its `.github/labeler.yml` filename union must match every changed filename. Documentation, Go test files, dedicated fixtures/benchmarks, and selected CI/development files qualify, including mixtures of those paths.
+
+Root and LZ4 module manifests, production code, release-controller code, the root Makefile, release-note controls, unknown paths, and mixed support/production PRs stay visible. `internal/tests` can be imported by production code, so its ordinary Go files stay visible too. The dedicated `tests/` tree is omitted entirely, including its importable serialization helpers. The guard reads this same policy for both paths of renames, rejects empty, incomplete or changing file metadata, and checks the actual label after the action. `sync-labels: true` removes the label when a complete classification no longer matches.
+
+Runs are serialized per PR. The workflow, its scripts and its rules come from `master`, without checking out or executing PR code. Only the small queue caller is read from the queue commit. Manual dispatch must run from `master`; its target is confirmed as a PR before checkout or dependency setup. Unconfirmed targets, including ordinary issues, receive no label writes. For confirmed PRs, failed or unexpectedly skipped setup/classification attempts omission-label cleanup without depending on the checkout or installed helper. Failed verification also attempts cleanup. Errors remain visible, and API outages can prevent removal. Before/after snapshot checks do not make classification atomic or race-free.
+
+The `release-notes` environment, used by the labeling job, must allow only `master`
+and `gh-readonly-queue/master/*`. It has no secrets and needs no reviewer, so queue
+entries do not wait. If Actions event policies restrict the labeling workflows,
+permit `merge_group`, `workflow_call` and `workflow_dispatch`.
+
+Before publishing, verify every merged PR since the candidate's preceding version tag whose labels will feed generated notes, including PRs that already carry the omission marker:
+
+1. Recheck each PR using **Actions → Label support-only release changes → Run workflow**, select `master`, and supply `pr_number`. The equivalent command is:
+
+   ```sh
+   gh workflow run label-release-notes.yml --ref master -f pr_number=123
+   ```
+
+2. Wait for that run to succeed. Confirm its PR number and logged final head/base, file count, snapshot hash and `omit` value. Check that the run describes the PR's final merged contents, not an earlier revision, and inspect the actual PR label and files against the policy. A failed, skipped, pending or outdated run does not establish eligibility; investigate and rerun before publishing.
+3. Enqueue the release PR only after these checks. Recheck any PR whose contents or classification changed during verification.
+
+Release publication is asynchronous and does not wait for labeling. The queue classifies its own PR; it does not backfill every earlier merged PR. If manual verification is missed, generated notes can retain omissions or unwanted support entries. Backfills affect future generated notes and do not rewrite published text.
+
+The marker is for GitHub release notes. The local Jira caller runs only workflow code from `master` and skips whole-name `omit-from-release-notes` labeled/unlabeled events, including manual changes. Automatic default-`GITHUB_TOKEN` label mutations do not trigger another label-event workflow. Other Jira events are preserved. Existing Jira copies are not cleaned, and other synchronization paths may restore them.
