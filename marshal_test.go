@@ -1026,6 +1026,71 @@ func TestUnmarshalMapIntoInterface(t *testing.T) {
 	}
 }
 
+func TestUnmarshalMapWithInterfaceKeys(t *testing.T) {
+	t.Parallel()
+
+	for _, typ := range []Type{TypeText, TypeVarchar} {
+		t.Run(typ.String(), func(t *testing.T) {
+			info := CollectionType{
+				NativeType: NewNativeType(protoVersion4, TypeMap),
+				Key:        NewNativeType(protoVersion4, typ),
+				Elem:       NewNativeType(protoVersion4, TypeInt),
+			}
+			data, err := Marshal(info, map[string]int{"": 1, "key": 2})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got map[any]int
+			if err := Unmarshal(info, data, &got); err != nil {
+				t.Fatal(err)
+			}
+			if len(got) != 2 || got[""] != 1 || got["key"] != 2 {
+				t.Fatalf("expected string keys, got %#v", got)
+			}
+		})
+	}
+}
+
+func TestUnmarshalMapWithInterfaceKeysAndValues(t *testing.T) {
+	t.Parallel()
+
+	info := CollectionType{
+		NativeType: NewNativeType(protoVersion4, TypeMap),
+		Key:        NewNativeType(protoVersion4, TypeText),
+		Elem:       NewNativeType(protoVersion4, TypeText),
+	}
+	data, err := Marshal(info, map[string]string{"key": "value"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[any]any
+	if err := Unmarshal(info, data, &got); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got["key"], []byte("value")) {
+		t.Fatalf("expected a string key and a []byte value, got %#v", got)
+	}
+}
+
+func TestUnmarshalMapRejectsNonComparableKey(t *testing.T) {
+	t.Parallel()
+
+	info := CollectionType{
+		NativeType: NewNativeType(protoVersion4, TypeMap),
+		Key:        NewNativeType(protoVersion4, TypeBlob),
+		Elem:       NewNativeType(protoVersion4, TypeInt),
+	}
+	data, err := Marshal(info, map[string]int{"key": 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[any]int
+	err = Unmarshal(info, data, &got)
+	if _, ok := err.(UnmarshalError); !ok || !strings.Contains(err.Error(), "not comparable") {
+		t.Fatalf("expected an UnmarshalError for a non-comparable blob key, got %v", err)
+	}
+}
+
 // TestUnmarshalListWithVectorIntoInterface tests that lists containing vectors
 // can be unmarshaled into *any (issue #692)
 func TestUnmarshalListWithVectorIntoInterface(t *testing.T) {
