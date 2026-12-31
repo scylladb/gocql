@@ -2000,6 +2000,7 @@ func TestCloneQueryAccountsForEveryField(t *testing.T) {
 		"skipPrepare":                {},
 		"disableSkipMetadata":        {},
 		"defaultTimestamp":           {},
+		"explicitTimestamp":          {},
 	}
 	speciallyHandled := map[string]struct{}{
 		"executionAttempts": {},
