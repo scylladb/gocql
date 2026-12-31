@@ -2357,16 +2357,33 @@ func TestTableEventRefetchesCreateStmts(t *testing.T) {
 	for _, initial := range []string{"STALE DESCRIBE OUTPUT", ""} {
 		t.Run(fmt.Sprintf("initial=%q", initial), func(t *testing.T) {
 			t.Parallel()
-			testTableEventRefetchesCreateStmts(t, initial)
+			testTableEventRefetchesCreateStmts(t, initial, false)
 		})
 	}
+	// The full refresh itself must record that the server returns DESCRIBE text.
+	t.Run("loaded by full refresh", func(t *testing.T) {
+		t.Parallel()
+		testTableEventRefetchesCreateStmts(t, "LOADED DESCRIBE OUTPUT", true)
+	})
 }
 
-func testTableEventRefetchesCreateStmts(t *testing.T, initial string) {
+func testTableEventRefetchesCreateStmts(t *testing.T, initial string, viaRefresh bool) {
 	s, ctrl := refreshAllSchemaSession(t)
-	s.metadataDescriber.metadata.keyspaceMetadata.updateKeyspace("ks1", func(ks *KeyspaceMetadata) {
-		ks.CreateStmts, ks.hasServerDescribe = initial, true
-	})
+	if viaRefresh {
+		ctrl.mu.Lock()
+		ctrl.describeText = initial
+		ctrl.mu.Unlock()
+		if err := s.metadataDescriber.refreshKeyspaceSchema("ks1"); err != nil {
+			t.Fatal(err)
+		}
+		if ks, _ := s.metadataDescriber.metadata.keyspaceMetadata.getKeyspace("ks1"); ks.CreateStmts != initial {
+			t.Fatalf("CreateStmts = %q after the full refresh, want %q", ks.CreateStmts, initial)
+		}
+	} else {
+		s.metadataDescriber.metadata.keyspaceMetadata.updateKeyspace("ks1", func(ks *KeyspaceMetadata) {
+			ks.CreateStmts, ks.hasServerDescribe = initial, true
+		})
+	}
 	s.handleSchemaEvent([]frame{
 		&frm.SchemaChangeTable{Change: "UPDATED", Keyspace: "ks1", Object: "t1"},
 		&frm.SchemaChangeTable{Change: "UPDATED", Keyspace: "ks1", Object: "t2"},

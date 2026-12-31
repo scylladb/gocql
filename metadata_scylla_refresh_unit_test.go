@@ -5,6 +5,7 @@ package gocql
 
 import (
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -111,4 +112,64 @@ func TestRefreshTableSchemaIgnoresStaleEmptyResult(t *testing.T) {
 	refreshTableSchemaNow(t, s, "t1")
 	requireTablets(t, s, map[string]bool{"ks1.t1": true, "ks1.t2": true, "ks2.t3": true})
 	requireNoMarker(t, s, "t1")
+}
+
+// A table refresh records itself only while a full refresh is in flight, so
+// the history stays bounded.
+func TestRefreshTableSchemaRecordsOnlyDuringFullRefresh(t *testing.T) {
+	t.Parallel()
+
+	s, _ := refreshAllSchemaSession(t)
+	refreshed := func() map[string]uint64 {
+		ks, _ := s.metadataDescriber.metadata.keyspaceMetadata.getKeyspace("ks1")
+		return ks.tablesRefreshed
+	}
+
+	s.metadataDescriber.fullRefreshes.Add(1) // a full refresh is running
+	refreshTableSchemaNow(t, s, "t1")
+	if _, ok := refreshed()["t1"]; !ok {
+		t.Fatalf("refresh during a full refresh was not recorded: %v", refreshed())
+	}
+	// The record must be the generation from before the queries, older than the one taken after them.
+	if ks, _ := s.metadataDescriber.metadata.keyspaceMetadata.getKeyspace("ks1"); refreshed()["t1"] >= ks.createStmtsSeq {
+		t.Fatalf("recorded %d, not older than the post-query generation %d", refreshed()["t1"], ks.createStmtsSeq)
+	}
+
+	s.metadataDescriber.fullRefreshes.Add(-1)
+	refreshTableSchemaNow(t, s, "t1")
+	if got := refreshed(); got != nil {
+		t.Fatalf("history kept with no full refresh in flight: %v", got)
+	}
+}
+
+// A table event that lands while a table refresh is querying may postdate its
+// results, so the refresh must not clear the event's marker; it queries again.
+func TestRefreshTableSchemaKeepsEventDuringQueries(t *testing.T) {
+	t.Parallel()
+
+	s, ctrl := refreshAllSchemaSession(t)
+	var mu sync.Mutex
+	rounds, fired := 0, false
+	ctrl.mu.Lock()
+	ctrl.onQuerySystem = func(stmt string) {
+		if !strings.Contains(stmt, "system_schema.tables") {
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		rounds++
+		if !fired {
+			fired = true
+			s.metadataDescriber.metadata.keyspaceMetadata.invalidateTable("ks1", "t1") // ALTER TABLE lands now
+		}
+	}
+	ctrl.mu.Unlock()
+
+	refreshTableSchemaNow(t, s, "t1")
+	requireNoMarker(t, s, "t1")
+	mu.Lock()
+	defer mu.Unlock()
+	if rounds != 2 {
+		t.Fatalf("table queried %d times, want 2: the result that raced the event was applied", rounds)
+	}
 }
