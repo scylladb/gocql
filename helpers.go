@@ -140,6 +140,9 @@ func goType(t TypeInfo) (reflect.Type, error) {
 	case TypeCustom:
 		// Handle VectorType encoded as custom
 		if vec, ok := asVectorType(t); ok {
+			if vec.SubType == nil {
+				return nil, fmt.Errorf("cannot create Go type for vector with no subtype")
+			}
 			innerPtr, err := vec.SubType.NewWithError()
 			if err != nil {
 				return nil, err

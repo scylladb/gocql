@@ -35,6 +35,7 @@ import (
 	"reflect"
 	"runtime"
 	"slices"
+	"sync"
 	"time"
 	"unsafe"
 
@@ -70,6 +71,67 @@ var (
 var (
 	ErrorUDTUnavailable = errors.New("UDT are not available on protocols less than 3, please update config")
 )
+
+// marshalBufPool is a sync.Pool of *bytes.Buffer used by collection and vector
+// marshal functions to avoid allocating a new Buffer on every call.
+//
+// Lifecycle: marshalList/marshalMap/marshalVector call getMarshalBuf to get a
+// pooled buffer, write the serialized data into it, then call finishMarshalBuf
+// which returns the data as a []byte that never aliases pooled storage (see
+// finishMarshalBuf for the small-copy / large-transfer split).
+var marshalBufPool = sync.Pool{
+	New: func() interface{} {
+		return &bytes.Buffer{}
+	},
+}
+
+// marshalBufMaxCap is the maximum capacity of a buffer that will be returned
+// to the pool. Buffers larger than this are left for GC to avoid holding
+// excessive memory in the pool from occasional large payloads.
+const marshalBufMaxCap = 64 * 1024 // 64 KiB
+
+// getMarshalBuf returns a *bytes.Buffer from the pool, reset and optionally
+// pre-grown to the given size hint. If sizeHint <= 0, no pre-grow is done.
+func getMarshalBuf(sizeHint int) *bytes.Buffer {
+	buf := marshalBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	if sizeHint > 0 {
+		buf.Grow(sizeHint)
+	}
+	return buf
+}
+
+// putMarshalBuf returns a *bytes.Buffer to the pool. Buffers whose capacity
+// exceeds marshalBufMaxCap are discarded to prevent the pool from holding
+// oversized allocations.
+func putMarshalBuf(buf *bytes.Buffer) {
+	if buf == nil {
+		return
+	}
+	if buf.Cap() > marshalBufMaxCap {
+		return // let GC collect oversized buffers
+	}
+	marshalBufPool.Put(buf)
+}
+
+// finishMarshalBuf returns the completed bytes of buf and releases buf.
+//
+// If buf's capacity is at most marshalBufMaxCap, the bytes are copied into a
+// right-sized slice and buf goes back to the pool, so the result never aliases
+// pooled storage. If the capacity is larger, buf would be dropped by
+// putMarshalBuf anyway, so its backing storage is handed to the caller as-is
+// (no second copy) and is never pooled or reused. The split is on capacity, not
+// length, so a short output in an oversized buffer is also transferred.
+func finishMarshalBuf(buf *bytes.Buffer) []byte {
+	if buf.Cap() > marshalBufMaxCap {
+		b := buf.Bytes()
+		return b[:len(b):len(b)]
+	}
+	result := make([]byte, buf.Len())
+	copy(result, buf.Bytes())
+	putMarshalBuf(buf)
+	return result
+}
 
 // Marshaler is an interface for custom unmarshaler.
 // Each value of the 'CQL binary protocol' consist of <value_len> and <value_data>.
@@ -732,9 +794,29 @@ func unmarshalDuration(data []byte, value any) error {
 	return nil
 }
 
-func writeCollectionSize(n int, buf *bytes.Buffer) error {
+// checkCollectionSize rejects counts the wire format cannot carry. Callers that
+// presize a buffer from the count must run it first, so an oversized count fails
+// before any allocation.
+func checkCollectionSize(n int) error {
 	if n > math.MaxInt32 {
 		return marshalErrorf("marshal: collection too large")
+	}
+	return nil
+}
+
+// presizeCollection reserves room for n more entries of perEntry wire bytes.
+// Callers run it only after the first element has marshalled, so a value that
+// cannot be encoded fails before a count-sized allocation. The product is
+// computed in int64 so it cannot overflow int on 32-bit builds.
+func presizeCollection(buf *bytes.Buffer, n, perEntry int) {
+	if need := int64(n) * int64(perEntry); need > 0 && need <= int64(math.MaxInt32) {
+		buf.Grow(int(need))
+	}
+}
+
+func writeCollectionSize(n int, buf *bytes.Buffer) error {
+	if err := checkCollectionSize(n); err != nil {
+		return err
 	}
 
 	tmp := [4]byte{byte(n >> 24), byte(n >> 16), byte(n >> 8), byte(n)}
@@ -759,17 +841,27 @@ func marshalList(info CollectionType, value any) ([]byte, error) {
 
 	switch k {
 	case reflect.Slice, reflect.Array:
-		buf := &bytes.Buffer{}
 		n := rv.Len()
+		if err := checkCollectionSize(n); err != nil {
+			return nil, err
+		}
+
+		buf := getMarshalBuf(0)
+		elemSize := fixedElemSize(info.Elem)
 
 		if err := writeCollectionSize(n, buf); err != nil {
+			putMarshalBuf(buf)
 			return nil, err
 		}
 
 		for i := 0; i < n; i++ {
 			item, err := Marshal(info.Elem, rv.Index(i).Interface())
 			if err != nil {
+				putMarshalBuf(buf)
 				return nil, err
+			}
+			if i == 0 && elemSize > 0 {
+				presizeCollection(buf, n, 4+elemSize)
 			}
 			itemLen := len(item)
 			// Set the value to null for supported protocols
@@ -777,11 +869,12 @@ func marshalList(info CollectionType, value any) ([]byte, error) {
 				itemLen = -1
 			}
 			if err := writeCollectionSize(itemLen, buf); err != nil {
+				putMarshalBuf(buf)
 				return nil, err
 			}
 			buf.Write(item)
 		}
-		return buf.Bytes(), nil
+		return finishMarshalBuf(buf), nil
 	case reflect.Map:
 		elem := t.Elem()
 		if elem.Kind() == reflect.Struct && elem.NumField() == 0 {
@@ -914,34 +1007,69 @@ func marshalVector(info VectorType, value any) ([]byte, error) {
 	} else if _, ok := value.(unsetColumn); ok {
 		return nil, nil
 	}
+	// A hand-built VectorType may leave SubType nil; there is no element encoding to use.
+	if info.Dimensions > 0 && info.SubType == nil {
+		return nil, marshalErrorf("marshal vector: vector type has no element type")
+	}
 
-	// Fast paths for []float64/[]float32 — skip reflect/per-element dispatch.
-	// dim=0 falls through to the generic path (CQL null semantics).
-	if info.Dimensions > 0 {
+	dim := info.Dimensions
+
+	// Fast paths for []float64/[]float32/[]int32/[]int/[]int64/[]UUID — skip
+	// reflect/per-element dispatch. dim=0 falls through to the generic path
+	// (CQL null semantics).
+	if dim > 0 {
 		switch info.SubType.Type() {
 		case TypeDouble:
 			if v, ok := value.([]float64); ok {
 				if v == nil {
 					return nil, nil
 				}
-				if len(v) != info.Dimensions {
-					return nil, marshalErrorf("expected vector with %d dimensions, received %d", info.Dimensions, len(v))
+				if len(v) != dim {
+					return nil, marshalErrorf("expected vector with %d dimensions, received %d", dim, len(v))
 				}
-				return marshalVectorFloat64(info.Dimensions, v)
+				return marshalVectorFloat64(dim, v)
 			}
 		case TypeFloat:
 			if v, ok := value.([]float32); ok {
 				if v == nil {
 					return nil, nil
 				}
-				if len(v) != info.Dimensions {
-					return nil, marshalErrorf("expected vector with %d dimensions, received %d", info.Dimensions, len(v))
+				if len(v) != dim {
+					return nil, marshalErrorf("expected vector with %d dimensions, received %d", dim, len(v))
 				}
-				return marshalVectorFloat32(info.Dimensions, v)
+				return marshalVectorFloat32(dim, v)
+			}
+		case TypeInt:
+			if vec, ok := value.([]int32); ok {
+				if vec == nil {
+					return nil, nil
+				}
+				return marshalVectorInt32(vec, dim)
+			}
+			if vec, ok := value.([]int); ok {
+				if vec == nil {
+					return nil, nil
+				}
+				return marshalVectorInt(vec, dim)
+			}
+		case TypeBigInt, TypeTimestamp:
+			if vec, ok := value.([]int64); ok {
+				if vec == nil {
+					return nil, nil
+				}
+				return marshalVectorInt64(vec, dim)
+			}
+		case TypeUUID, TypeTimeUUID:
+			if vec, ok := value.([]UUID); ok {
+				if vec == nil {
+					return nil, nil
+				}
+				return marshalVectorUUID(vec, dim)
 			}
 		}
 	}
 
+	// Slow path: reflection-based marshal for all other types.
 	rv := reflect.ValueOf(value)
 	t := rv.Type()
 	k := t.Kind()
@@ -952,22 +1080,29 @@ func marshalVector(info VectorType, value any) ([]byte, error) {
 	switch k {
 	case reflect.Slice, reflect.Array:
 		n := rv.Len()
-		if n != info.Dimensions {
-			return nil, marshalErrorf("expected vector with %d dimensions, received %d", info.Dimensions, n)
+		if n != dim {
+			return nil, marshalErrorf("expected vector with %d dimensions, received %d", dim, n)
+		}
+		// A 0-dimension vector has no wire representation; treat it as
+		// CQL null rather than a zero-length, non-nil byte slice.
+		if n == 0 {
+			return nil, nil
 		}
 
 		isLengthType := isVectorVariableLengthType(info.SubType)
-		buf := &bytes.Buffer{}
+		sizeHint := 0
 		if !isLengthType {
-			if elemSize := vectorFixedElemSize(info.SubType); elemSize > 0 {
+			if elemSize := fixedElemSize(info.SubType); elemSize > 0 {
 				if needed := int64(n) * int64(elemSize); needed > 0 && needed <= math.MaxInt32 {
-					buf.Grow(int(needed))
+					sizeHint = int(needed)
 				}
 			}
 		}
+		buf := getMarshalBuf(sizeHint)
 		for i := 0; i < n; i++ {
 			item, err := Marshal(info.SubType, rv.Index(i).Interface())
 			if err != nil {
+				putMarshalBuf(buf)
 				return nil, err
 			}
 			if isLengthType {
@@ -975,27 +1110,21 @@ func marshalVector(info VectorType, value any) ([]byte, error) {
 			}
 			buf.Write(item)
 		}
-		return buf.Bytes(), nil
+		return finishMarshalBuf(buf), nil
 	}
 	return nil, marshalErrorf("can not marshal %T into %s. Accepted types: slice, array.", value, info)
-}
-
-// vectorSliceReuse reuses *dst's backing array when cap is sufficient.
-func vectorSliceReuse[T any](dst *[]T, dim int) []T {
-	vec := *dst
-	if cap(vec) >= dim {
-		vec = vec[:dim]
-	} else {
-		vec = make([]T, dim)
-	}
-	return vec
 }
 
 // marshalVectorFloat64 encodes []float64 as contiguous big-endian IEEE 754 doubles.
 func marshalVectorFloat64(dim int, vec []float64) ([]byte, error) {
 	buf := make([]byte, dim*8)
-	for i, v := range vec {
-		binary.BigEndian.PutUint64(buf[i*8:], math.Float64bits(v))
+	out := buf
+	for _, v := range vec {
+		if len(out) < 8 {
+			break // unreachable: lets the compiler drop the per-element bounds check
+		}
+		binary.BigEndian.PutUint64(out, math.Float64bits(v))
+		out = out[8:]
 	}
 	return buf, nil
 }
@@ -1003,8 +1132,13 @@ func marshalVectorFloat64(dim int, vec []float64) ([]byte, error) {
 // marshalVectorFloat32 encodes []float32 as contiguous big-endian IEEE 754 floats.
 func marshalVectorFloat32(dim int, vec []float32) ([]byte, error) {
 	buf := make([]byte, dim*4)
-	for i, v := range vec {
-		binary.BigEndian.PutUint32(buf[i*4:], math.Float32bits(v))
+	out := buf
+	for _, v := range vec {
+		if len(out) < 4 {
+			break // unreachable: lets the compiler drop the per-element bounds check
+		}
+		binary.BigEndian.PutUint32(out, math.Float32bits(v))
+		out = out[4:]
 	}
 	return buf, nil
 }
@@ -1013,7 +1147,11 @@ func marshalVectorFloat32(dim int, vec []float32) ([]byte, error) {
 // The caller is responsible for ensuring data is dim*8 bytes and vec has length dim.
 func unmarshalVectorFloat64(data []byte, vec []float64) {
 	for i := range vec {
-		vec[i] = math.Float64frombits(binary.BigEndian.Uint64(data[i*8:]))
+		if len(data) < 8 {
+			return // unreachable: lets the compiler drop the per-element bounds check
+		}
+		vec[i] = math.Float64frombits(binary.BigEndian.Uint64(data))
+		data = data[8:]
 	}
 }
 
@@ -1021,7 +1159,11 @@ func unmarshalVectorFloat64(data []byte, vec []float64) {
 // The caller is responsible for ensuring data is dim*4 bytes and vec has length dim.
 func unmarshalVectorFloat32(data []byte, vec []float32) {
 	for i := range vec {
-		vec[i] = math.Float32frombits(binary.BigEndian.Uint32(data[i*4:]))
+		if len(data) < 4 {
+			return // unreachable: lets the compiler drop the per-element bounds check
+		}
+		vec[i] = math.Float32frombits(binary.BigEndian.Uint32(data))
+		data = data[4:]
 	}
 }
 
@@ -1035,6 +1177,9 @@ func unmarshalVector(info VectorType, data []byte, value any) error {
 	if info.Dimensions < 0 {
 		return unmarshalErrorf("unmarshal vector: negative dimensions %d", info.Dimensions)
 	}
+	if info.Dimensions > 0 && data != nil && info.SubType == nil {
+		return unmarshalErrorf("unmarshal vector: vector type has no element type")
+	}
 	// Nothing allocates at zero dimensions, so the bound has nothing to do -- and
 	// vectorElemMinSize would dereference a SubType a caller of Unmarshal is free to
 	// leave nil, turning this guard into the panic it exists to prevent.
@@ -1045,35 +1190,57 @@ func unmarshalVector(info VectorType, data []byte, value any) error {
 		}
 	}
 
-	// Fast paths for *[]float64/*[]float32 — skip reflect/per-element dispatch.
-	// nil/empty and dim=0 fall through to the generic path.
-	if info.Dimensions > 0 && data != nil {
+	dim := info.Dimensions
+
+	// Fast paths for *[]float64/*[]float32/*[]int32/*[]int/*[]int64/*[]UUID —
+	// skip reflect/per-element dispatch. nil/empty and dim=0 fall through to
+	// the generic path.
+	if dim > 0 && data != nil {
 		switch info.SubType.Type() {
 		case TypeDouble:
 			if dst, ok := value.(*[]float64); ok {
-				expected := info.Dimensions * 8
+				expected := dim * 8
 				if len(data) != expected {
 					return unmarshalErrorf("unmarshal vector<double>: expected %d bytes, got %d", expected, len(data))
 				}
-				vec := vectorSliceReuse(dst, info.Dimensions)
+				// Always allocate fresh: reusing *dst's backing array would
+				// alias a result the caller retained from an earlier decode
+				// (Iter.Scan gives no "valid until next Scan" guarantee).
+				vec := make([]float64, dim)
 				unmarshalVectorFloat64(data, vec)
 				*dst = vec
 				return nil
 			}
 		case TypeFloat:
 			if dst, ok := value.(*[]float32); ok {
-				expected := info.Dimensions * 4
+				expected := dim * 4
 				if len(data) != expected {
 					return unmarshalErrorf("unmarshal vector<float>: expected %d bytes, got %d", expected, len(data))
 				}
-				vec := vectorSliceReuse(dst, info.Dimensions)
+				vec := make([]float32, dim)
 				unmarshalVectorFloat32(data, vec)
 				*dst = vec
 				return nil
 			}
+		case TypeInt:
+			if dst, ok := value.(*[]int32); ok {
+				return unmarshalVectorInt32(data, dim, dst)
+			}
+			if dst, ok := value.(*[]int); ok {
+				return unmarshalVectorInt(data, dim, dst)
+			}
+		case TypeBigInt, TypeTimestamp:
+			if dst, ok := value.(*[]int64); ok {
+				return unmarshalVectorInt64(data, dim, dst)
+			}
+		case TypeUUID, TypeTimeUUID:
+			if dst, ok := value.(*[]UUID); ok {
+				return unmarshalVectorUUID(data, dim, dst)
+			}
 		}
 	}
 
+	// Slow path: reflection-based unmarshal for all other types.
 	rv := reflect.ValueOf(value)
 	if rv.Kind() != reflect.Ptr {
 		return unmarshalErrorf("can not unmarshal into non-pointer %T", value)
@@ -1105,7 +1272,7 @@ func unmarshalVector(info VectorType, data []byte, value any) error {
 			rv.Set(reflect.Zero(t))
 			return nil
 		}
-		if info.Dimensions == 0 {
+		if dim == 0 {
 			if len(data) > 0 {
 				return unmarshalErrorf("unmarshal vector: %d bytes of data for 0-dimension vector", len(data))
 			}
@@ -1119,18 +1286,18 @@ func unmarshalVector(info VectorType, data []byte, value any) error {
 			return nil
 		}
 		if k == reflect.Array {
-			if rv.Len() != info.Dimensions {
-				return unmarshalErrorf("unmarshal vector: array of size %d cannot store vector of %d dimensions", rv.Len(), info.Dimensions)
+			if rv.Len() != dim {
+				return unmarshalErrorf("unmarshal vector: array of size %d cannot store vector of %d dimensions", rv.Len(), dim)
 			}
 		} else {
-			rv.Set(reflect.MakeSlice(t, info.Dimensions, info.Dimensions))
+			rv.Set(reflect.MakeSlice(t, dim, dim))
 			if rv.Kind() == reflect.Interface {
 				rv = rv.Elem()
 			}
 		}
-		elemSize := len(data) / info.Dimensions
+		elemSize := len(data) / dim
 		isLengthType := isVectorVariableLengthType(info.SubType)
-		for i := 0; i < info.Dimensions; i++ {
+		for i := 0; i < dim; i++ {
 			offset := 0
 			if isLengthType {
 				m, p, err := readUnsignedVInt(data)
@@ -1171,11 +1338,17 @@ func unmarshalVector(info VectorType, data []byte, value any) error {
 // vector has no fixed size of its own, so without the recursion the caller's bound
 // falls back to one byte per element for the types whose real minimum is largest.
 func vectorElemMinSize(elemType TypeInfo) int {
-	if fixed := vectorFixedElemSize(elemType); fixed > 0 {
-		return fixed
+	// A type that carries a vint length prefix in a vector can be empty on the wire
+	// even when it has a fixed size elsewhere (date, time, counter), so only types
+	// without the prefix have a fixed minimum.
+	variable := isVectorVariableLengthType(elemType)
+	if !variable {
+		if fixed := fixedElemSize(elemType); fixed > 0 {
+			return fixed
+		}
 	}
 	size := int64(0)
-	if isVectorVariableLengthType(elemType) {
+	if variable {
 		size = 1 // the vint length of an empty element
 	}
 	// Dimensions is the peer's number at every level, so saturate rather than wrap.
@@ -1192,18 +1365,223 @@ func vectorElemMinSize(elemType TypeInfo) int {
 	return int(size)
 }
 
-func vectorFixedElemSize(elemType TypeInfo) int {
-	switch elemType.Type() {
-	case TypeBoolean:
-		return 1
-	case TypeInt, TypeFloat:
+// fixedElemSize returns the wire-format byte size for fixed-length CQL types.
+// Returns 0 for variable-length or unknown types.
+// Note: TypeBoolean (1B), TypeTinyInt (1B) and TypeSmallInt (2B) are left out
+// because the pre-sizing benefit for such small types is negligible. That is
+// independent of their wire classification: Boolean is fixed-length in a vector
+// (see isVectorVariableLengthType), while TinyInt and SmallInt are variable-length.
+// collectionElemType is t's type, or TypeCustom, which no fast path handles,
+// when a hand-built collection type leaves it nil; the generic path copes.
+func collectionElemType(t TypeInfo) Type {
+	if t == nil {
+		return TypeCustom
+	}
+	return t.Type()
+}
+
+func fixedElemSize(elemType TypeInfo) int {
+	switch collectionElemType(elemType) {
+	case TypeInt, TypeFloat, TypeDate:
 		return 4
-	case TypeBigInt, TypeDouble, TypeTimestamp:
+	case TypeBigInt, TypeDouble, TypeTimestamp, TypeCounter, TypeTime:
 		return 8
 	case TypeUUID, TypeTimeUUID:
 		return 16
 	}
 	return 0
+}
+
+// vectorByteSize returns the total byte size of a vector with the given number
+// of dimensions and per-element byte size. It returns an error if the result
+// would overflow int.
+func vectorByteSize(dim, elemSize int) (int, error) {
+	n := int64(dim) * int64(elemSize)
+	if n < 0 || n > math.MaxInt32 {
+		return 0, marshalErrorf("vector byte size overflow: %d * %d", dim, elemSize)
+	}
+	return int(n), nil
+}
+
+// --- Vector fast-path marshal functions ---
+// These use encoding/binary.BigEndian directly, avoiding per-element
+// reflection and the generic Marshal() call for common fixed-size types.
+// Each function validates dimensions and checks for byte-size overflow. The
+// loops advance a slice and test its length, a form the compiler proves in
+// bounds, so the hot loop carries no per-element bounds check.
+
+func marshalVectorInt32(vec []int32, dim int) ([]byte, error) {
+	if len(vec) != dim {
+		return nil, marshalErrorf("expected vector with %d dimensions, received %d", dim, len(vec))
+	}
+	size, err := vectorByteSize(dim, 4)
+	if err != nil {
+		return nil, err
+	}
+	buf := make([]byte, size)
+	out := buf
+	for _, v := range vec {
+		if len(out) < 4 {
+			break // unreachable: lets the compiler drop the per-element bounds check
+		}
+		binary.BigEndian.PutUint32(out, uint32(v))
+		out = out[4:]
+	}
+	return buf, nil
+}
+
+func marshalVectorInt(vec []int, dim int) ([]byte, error) {
+	if len(vec) != dim {
+		return nil, marshalErrorf("expected vector with %d dimensions, received %d", dim, len(vec))
+	}
+	size, err := vectorByteSize(dim, 4)
+	if err != nil {
+		return nil, err
+	}
+	buf := make([]byte, size)
+	out := buf
+	for _, v := range vec {
+		if len(out) < 4 {
+			break // unreachable: lets the compiler drop the per-element bounds check
+		}
+		if v > math.MaxInt32 || v < math.MinInt32 {
+			_, err := marshalInt(v) // the generic path's error, with its cause
+			return nil, err
+		}
+		binary.BigEndian.PutUint32(out, uint32(int32(v)))
+		out = out[4:]
+	}
+	return buf, nil
+}
+
+func marshalVectorInt64(vec []int64, dim int) ([]byte, error) {
+	if len(vec) != dim {
+		return nil, marshalErrorf("expected vector with %d dimensions, received %d", dim, len(vec))
+	}
+	size, err := vectorByteSize(dim, 8)
+	if err != nil {
+		return nil, err
+	}
+	buf := make([]byte, size)
+	out := buf
+	for _, v := range vec {
+		if len(out) < 8 {
+			break // unreachable: lets the compiler drop the per-element bounds check
+		}
+		binary.BigEndian.PutUint64(out, uint64(v))
+		out = out[8:]
+	}
+	return buf, nil
+}
+
+func marshalVectorUUID(vec []UUID, dim int) ([]byte, error) {
+	if len(vec) != dim {
+		return nil, marshalErrorf("expected vector with %d dimensions, received %d", dim, len(vec))
+	}
+	size, err := vectorByteSize(dim, 16)
+	if err != nil {
+		return nil, err
+	}
+	buf := make([]byte, size)
+	out := buf
+	for _, v := range vec {
+		if len(out) < 16 {
+			break // unreachable: lets the compiler drop the per-element bounds check
+		}
+		*(*UUID)(out) = v
+		out = out[16:]
+	}
+	return buf, nil
+}
+
+// --- Vector fast-path unmarshal functions ---
+// These read from raw bytes using encoding/binary.BigEndian directly, into a
+// fresh backing array per decode (see TestVectorFloat_NoAliasing).
+//
+// Deliberately stricter than the generic path on payload length: each decoder
+// requires len(data) to be exactly the fixed element width times dim, where
+// the reflect path derives the element size as len(data)/dim and silently
+// ignores trailing bytes. Trailing bytes mean a corrupt or misframed value,
+// and an error beats quietly decoding it.
+
+func unmarshalVectorInt32(data []byte, dim int, dst *[]int32) error {
+	expected, err := vectorByteSize(dim, 4)
+	if err != nil {
+		return err
+	}
+	if len(data) != expected {
+		return unmarshalErrorf("unmarshal vector: expected %d bytes for %d int32 dimensions, got %d", expected, dim, len(data))
+	}
+	vec := make([]int32, dim)
+	for i := range vec {
+		if len(data) < 4 {
+			break // unreachable: lets the compiler drop the per-element bounds check
+		}
+		vec[i] = int32(binary.BigEndian.Uint32(data))
+		data = data[4:]
+	}
+	*dst = vec
+	return nil
+}
+
+func unmarshalVectorInt(data []byte, dim int, dst *[]int) error {
+	expected, err := vectorByteSize(dim, 4)
+	if err != nil {
+		return err
+	}
+	if len(data) != expected {
+		return unmarshalErrorf("unmarshal vector: expected %d bytes for %d int dimensions, got %d", expected, dim, len(data))
+	}
+	vec := make([]int, dim)
+	for i := range vec {
+		if len(data) < 4 {
+			break // unreachable: lets the compiler drop the per-element bounds check
+		}
+		vec[i] = int(int32(binary.BigEndian.Uint32(data)))
+		data = data[4:]
+	}
+	*dst = vec
+	return nil
+}
+
+func unmarshalVectorInt64(data []byte, dim int, dst *[]int64) error {
+	expected, err := vectorByteSize(dim, 8)
+	if err != nil {
+		return err
+	}
+	if len(data) != expected {
+		return unmarshalErrorf("unmarshal vector: expected %d bytes for %d int64 dimensions, got %d", expected, dim, len(data))
+	}
+	vec := make([]int64, dim)
+	for i := range vec {
+		if len(data) < 8 {
+			break // unreachable: lets the compiler drop the per-element bounds check
+		}
+		vec[i] = int64(binary.BigEndian.Uint64(data))
+		data = data[8:]
+	}
+	*dst = vec
+	return nil
+}
+
+func unmarshalVectorUUID(data []byte, dim int, dst *[]UUID) error {
+	expected, err := vectorByteSize(dim, 16)
+	if err != nil {
+		return err
+	}
+	if len(data) != expected {
+		return unmarshalErrorf("unmarshal vector: expected %d bytes for %d UUID dimensions, got %d", expected, dim, len(data))
+	}
+	vec := make([]UUID, dim)
+	for i := range vec {
+		if len(data) < 16 {
+			break // unreachable: lets the compiler drop the per-element bounds check
+		}
+		vec[i] = UUID(data[:16])
+		data = data[16:]
+	}
+	*dst = vec
+	return nil
 }
 
 // isVectorVariableLengthType determines if a type requires explicit length serialization within a vector.
@@ -1227,6 +1605,9 @@ func vectorFixedElemSize(elemType TypeInfo) int {
 //
 // Reference: https://github.com/apache/cassandra/blob/trunk/src/java/org/apache/cassandra/db/marshal/VectorType.java
 func isVectorVariableLengthType(elemType TypeInfo) bool {
+	if elemType == nil { // a nested vector without an element type; decoding it reports that
+		return false
+	}
 	switch elemType.Type() {
 	case TypeVarchar, TypeAscii, TypeBlob, TypeText,
 		TypeCounter,
@@ -1304,22 +1685,28 @@ func marshalMap(info CollectionType, value any) ([]byte, error) {
 		return nil, nil
 	}
 
-	buf := &bytes.Buffer{}
 	n := rv.Len()
+	if err := checkCollectionSize(n); err != nil {
+		return nil, err
+	}
+
+	buf := getMarshalBuf(0)
+	keySize := fixedElemSize(info.Key)
+	valSize := fixedElemSize(info.Elem)
+	presized := keySize == 0 || valSize == 0
 
 	if err := writeCollectionSize(n, buf); err != nil {
+		putMarshalBuf(buf)
 		return nil, err
 	}
 
 	var entries [][2]int
-	if n > 1 {
-		entries = make([][2]int, 0, n)
-	}
 	iter := rv.MapRange()
 	for iter.Next() {
 		start := buf.Len()
 		item, err := Marshal(info.Key, iter.Key().Interface())
 		if err != nil {
+			putMarshalBuf(buf)
 			return nil, err
 		}
 		itemLen := len(item)
@@ -1328,12 +1715,14 @@ func marshalMap(info CollectionType, value any) ([]byte, error) {
 			itemLen = -1
 		}
 		if err := writeCollectionSize(itemLen, buf); err != nil {
+			putMarshalBuf(buf)
 			return nil, err
 		}
 		buf.Write(item)
 
 		item, err = Marshal(info.Elem, iter.Value().Interface())
 		if err != nil {
+			putMarshalBuf(buf)
 			return nil, err
 		}
 		itemLen = len(item)
@@ -1342,14 +1731,34 @@ func marshalMap(info CollectionType, value any) ([]byte, error) {
 			itemLen = -1
 		}
 		if err := writeCollectionSize(itemLen, buf); err != nil {
+			putMarshalBuf(buf)
 			return nil, err
 		}
 		buf.Write(item)
+		if !presized {
+			presized = true
+			presizeCollection(buf, n-1, 4+keySize+4+valSize)
+		}
 		if n > 1 {
+			if entries == nil { // sized once an entry has marshalled, like buf
+				entries = make([][2]int, 0, n)
+			}
 			entries = append(entries, [2]int{start, buf.Len()})
 		}
 	}
-	return sortCollectionEntries(buf.Bytes(), entries), nil
+	return finishSortedMarshalBuf(buf, entries), nil
+}
+
+// finishSortedMarshalBuf is finishMarshalBuf for map-backed collections: the
+// entries are returned in sorted order (see sortCollectionEntries).
+func finishSortedMarshalBuf(buf *bytes.Buffer, entries [][2]int) []byte {
+	data := buf.Bytes()
+	out := sortCollectionEntries(data, entries)
+	if &out[0] == &data[0] { // already sorted, still backed by buf
+		return finishMarshalBuf(buf)
+	}
+	putMarshalBuf(buf)
+	return out
 }
 
 // Go maps have no iteration order. Sort complete encoded entries so equivalent
@@ -1371,10 +1780,217 @@ func sortCollectionEntries(data []byte, entries [][2]int) []byte {
 	return out
 }
 
+// readMapSize is readCollectionSize with a map-specific eof message.
+func readMapSize(data []byte) (size, read int, err error) {
+	if len(data) < 4 {
+		return 0, 0, unmarshalErrorf("unmarshal map: unexpected eof")
+	}
+	size = int(int32(data[0])<<24 | int32(data[1])<<16 | int32(data[2])<<8 | int32(data[3]))
+	return size, 4, nil
+}
+
+// Bounds n by len(rest)/8 (two 4-byte length prefixes per entry) to avoid huge allocations.
+func readMapHeader(data []byte) (int, []byte, error) {
+	n, p, err := readMapSize(data)
+	if err != nil {
+		return 0, nil, err
+	}
+	if n < 0 {
+		return 0, nil, unmarshalErrorf("unmarshal map: negative size %d", n)
+	}
+	rest := data[p:]
+	if n > len(rest)/8 {
+		return 0, nil, unmarshalErrorf("unmarshal map: invalid size %d", n)
+	}
+	return n, rest, nil
+}
+
+// readMapEntryData returns a key/value's bytes (nil if null) and bytes consumed.
+func readMapEntryData(data []byte) (entryData []byte, consumed int, err error) {
+	m, read, err := readMapSize(data)
+	if err != nil {
+		return nil, 0, err
+	}
+	if m < 0 {
+		return nil, read, nil
+	}
+	// len(data)-read avoids read+m overflow on 32-bit.
+	if m > len(data)-read {
+		return nil, 0, unmarshalErrorf("unmarshal map: unexpected eof")
+	}
+	return data[read : read+m], read + m, nil
+}
+
+// Ascii is excluded: the generic path validates its bytes.
+func isRawStringType(t Type) bool {
+	return t == TypeVarchar || t == TypeText
+}
+
+// Returns handled=false to fall through to the reflect path.
+func unmarshalMapFast(info CollectionType, data []byte, value any) (bool, error) {
+	if data == nil {
+		return false, nil
+	}
+
+	switch v := value.(type) {
+	case *map[string]string:
+		if !keyElemIs(info, isRawStringType, isRawStringType) {
+			return false, nil
+		}
+		return true, unmarshalMapEntries(data, v, decodeMapString, decodeMapString)
+	case *map[string][]byte:
+		if !keyElemIs(info, isRawStringType, isType(TypeBlob)) {
+			return false, nil
+		}
+		return true, unmarshalMapEntries(data, v, decodeMapString, decodeMapBytes)
+	case *map[string]int64:
+		if !keyElemIs(info, isRawStringType, isInt64Type) {
+			return false, nil
+		}
+		return true, unmarshalMapEntries(data, v, decodeMapString, int64Decoder(info.Elem.Type()))
+	case *map[string]int32:
+		if !keyElemIs(info, isRawStringType, isType(TypeInt)) {
+			return false, nil
+		}
+		return true, unmarshalMapEntries(data, v, decodeMapString, decodeMapInt32)
+	case *map[string]float64:
+		if !keyElemIs(info, isRawStringType, isType(TypeDouble)) {
+			return false, nil
+		}
+		return true, unmarshalMapEntries(data, v, decodeMapString, decodeMapFloat64)
+	case *map[string]bool:
+		if !keyElemIs(info, isRawStringType, isType(TypeBoolean)) {
+			return false, nil
+		}
+		return true, unmarshalMapEntries(data, v, decodeMapString, decodeMapBool)
+	case *map[int64]string:
+		if !keyElemIs(info, isInt64Type, isRawStringType) {
+			return false, nil
+		}
+		return true, unmarshalMapEntries(data, v, int64Decoder(info.Key.Type()), decodeMapString)
+	case *map[int64]int64:
+		if !keyElemIs(info, isInt64Type, isInt64Type) {
+			return false, nil
+		}
+		return true, unmarshalMapEntries(data, v, int64Decoder(info.Key.Type()), int64Decoder(info.Elem.Type()))
+	}
+	return false, nil
+}
+
+// keyElemIs is false when Key or Elem is nil (reflect path handles those).
+func keyElemIs(info CollectionType, key, elem func(Type) bool) bool {
+	return info.Key != nil && info.Elem != nil && key(info.Key.Type()) && elem(info.Elem.Type())
+}
+
+func isType(want Type) func(Type) bool { return func(t Type) bool { return t == want } }
+
+func isInt64Type(t Type) bool { return t == TypeBigInt || t == TypeCounter }
+
+func int64Decoder(t Type) func([]byte) (int64, error) {
+	if t == TypeCounter {
+		return decodeMapCounter
+	}
+	return decodeMapInt64
+}
+
+func decodeMapString(b []byte) (string, error) { return string(b), nil }
+
+func decodeMapBytes(b []byte) ([]byte, error) {
+	// Copy the value bytes since the underlying buffer may be reused.
+	if b == nil {
+		return nil, nil
+	}
+	v := make([]byte, len(b))
+	copy(v, b)
+	return v, nil
+}
+
+func decodeMapInt64(b []byte) (int64, error) {
+	var v int64
+	if err := bigint.DecInt64(b, &v); err != nil {
+		return 0, err
+	}
+	return v, nil
+}
+
+func decodeMapCounter(b []byte) (int64, error) {
+	var v int64
+	if err := counter.DecInt64(b, &v); err != nil {
+		return 0, err
+	}
+	return v, nil
+}
+
+func decodeMapInt32(b []byte) (int32, error) {
+	var v int32
+	if err := cqlint.DecInt32(b, &v); err != nil {
+		return 0, err
+	}
+	return v, nil
+}
+
+func decodeMapFloat64(b []byte) (float64, error) {
+	var v float64
+	if err := double.DecFloat64(b, &v); err != nil {
+		return 0, err
+	}
+	return v, nil
+}
+
+func decodeMapBool(b []byte) (bool, error) {
+	var v bool
+	if err := boolean.DecBool(b, &v); err != nil {
+		return false, err
+	}
+	return v, nil
+}
+
+// unmarshalMapEntries decodes a CQL map's entries into *dest.
+func unmarshalMapEntries[K comparable, V any](data []byte, dest *map[K]V, decodeKey func([]byte) (K, error), decodeVal func([]byte) (V, error)) error {
+	if dest == nil {
+		return unmarshalErrorf("can not unmarshal into nil pointer %T", dest)
+	}
+	n, data, err := readMapHeader(data)
+	if err != nil {
+		return err
+	}
+	m := make(map[K]V, n)
+	for i := 0; i < n; i++ {
+		keyData, c, err := readMapEntryData(data)
+		if err != nil {
+			return err
+		}
+		data = data[c:]
+		k, err := decodeKey(keyData)
+		if err != nil {
+			return wrapUnmarshalError(err, "unmarshal map key")
+		}
+		valData, c, err := readMapEntryData(data)
+		if err != nil {
+			return err
+		}
+		data = data[c:]
+		v, err := decodeVal(valData)
+		if err != nil {
+			return wrapUnmarshalError(err, "unmarshal map value")
+		}
+		m[k] = v
+	}
+	*dest = m
+	return nil
+}
+
 func unmarshalMap(info CollectionType, data []byte, value any) error {
+	if handled, err := unmarshalMapFast(info, data, value); handled {
+		return err
+	}
+
 	rv := reflect.ValueOf(value)
 	if rv.Kind() != reflect.Ptr {
 		return unmarshalErrorf("can not unmarshal into non-pointer %T", value)
+	}
+	if rv.IsNil() {
+		return unmarshalErrorf("can not unmarshal into nil pointer %T", value)
 	}
 	rv = rv.Elem()
 	t := rv.Type()
@@ -1383,6 +1999,9 @@ func unmarshalMap(info CollectionType, data []byte, value any) error {
 	if t.Kind() == reflect.Interface {
 		if t.NumMethod() != 0 {
 			return unmarshalErrorf("can not unmarshal into non-empty interface %T", value)
+		}
+		if info.Key == nil || info.Elem == nil {
+			return unmarshalErrorf("unmarshal map: missing key or element type")
 		}
 		// Create a properly typed map based on the key and element types
 		keyGoType, err := goType(info.Key)
@@ -1403,59 +2022,36 @@ func unmarshalMap(info CollectionType, data []byte, value any) error {
 		rv.Set(reflect.Zero(t))
 		return nil
 	}
-	n, p, err := readCollectionSize(data)
+	n, data, err := readMapHeader(data)
 	if err != nil {
 		return err
 	}
-	if n < 0 {
-		return unmarshalErrorf("negative map size %d", n)
-	}
-	if n > (len(data)-p)/8 {
-		return unmarshalErrorf("unmarshal map: invalid size %d", n)
+	if n > 0 && (info.Key == nil || info.Elem == nil) {
+		return unmarshalErrorf("unmarshal map: missing key or element type")
 	}
 	rv.Set(reflect.MakeMapWithSize(t, n))
 	// If rv was an interface, get the underlying map
 	if rv.Kind() == reflect.Interface {
 		rv = rv.Elem()
 	}
-	data = data[p:]
 	for i := 0; i < n; i++ {
-		m, p, err := readCollectionSize(data)
+		keyData, c, err := readMapEntryData(data)
 		if err != nil {
 			return err
 		}
-		data = data[p:]
+		data = data[c:]
 		key := reflect.New(t.Key())
-		// In case m < 0, the key is null, and unmarshalData should be nil.
-		var unmarshalData []byte
-		if m >= 0 {
-			if len(data) < m {
-				return unmarshalErrorf("unmarshal map: unexpected eof")
-			}
-			unmarshalData = data[:m]
-			data = data[m:]
-		}
-		if err := Unmarshal(info.Key, unmarshalData, key.Interface()); err != nil {
+		if err := Unmarshal(info.Key, keyData, key.Interface()); err != nil {
 			return err
 		}
 
-		m, p, err = readCollectionSize(data)
+		valData, c, err := readMapEntryData(data)
 		if err != nil {
 			return err
 		}
-		data = data[p:]
+		data = data[c:]
 		val := reflect.New(t.Elem())
-
-		// In case m < 0, the value is null, and unmarshalData should be nil.
-		unmarshalData = nil
-		if m >= 0 {
-			if len(data) < m {
-				return unmarshalErrorf("unmarshal map: unexpected eof")
-			}
-			unmarshalData = data[:m]
-			data = data[m:]
-		}
-		if err := Unmarshal(info.Elem, unmarshalData, val.Interface()); err != nil {
+		if err := Unmarshal(info.Elem, valData, val.Interface()); err != nil {
 			return err
 		}
 
@@ -2162,11 +2758,72 @@ type VectorType struct {
 
 // Zero returns the zero value for the vector CQL type.
 func (v VectorType) Zero() any {
-	t, e := v.SubType.NewWithError()
+	if v.SubType == nil {
+		return nil
+	}
+	sub := v.SubType
+	// shortcut: a nested vector resolves its element type from the inner type's
+	// custom string, as master did, so only a type that carries one decodes into
+	// an interface; full nested-vector support is left for later.
+	if inner, nested := sub.(VectorType); nested {
+		sub = inner.NativeType
+	}
+	t, e := sub.NewWithError()
 	if e != nil {
 		return nil
 	}
 	return reflect.Zero(reflect.SliceOf(reflect.TypeOf(t))).Interface()
+}
+
+// NewWithError returns a pointer to an empty slice of the appropriate Go type
+// for common vector element types, avoiding the expensive goType() → asVectorType()
+// re-parse of Java type strings on every call.
+func (v VectorType) NewWithError() (any, error) {
+	if nt, ok := v.SubType.(NativeType); ok {
+		switch nt.typ {
+		case TypeFloat:
+			return new([]float32), nil
+		case TypeDouble:
+			return new([]float64), nil
+		case TypeInt:
+			return new([]int), nil
+		case TypeBigInt:
+			return new([]int64), nil
+		case TypeUUID, TypeTimeUUID:
+			return new([]UUID), nil
+		case TypeText, TypeVarchar, TypeAscii:
+			return new([]string), nil
+		case TypeBlob:
+			return new([][]byte), nil
+		case TypeBoolean:
+			return new([]bool), nil
+		case TypeSmallInt:
+			return new([]int16), nil
+		case TypeTinyInt:
+			return new([]int8), nil
+		case TypeTime:
+			return new([]time.Duration), nil
+		case TypeCounter:
+			return new([]int64), nil
+		case TypeTimestamp, TypeDate:
+			return new([]time.Time), nil
+		}
+	}
+	// MapScan and RowData do not decode nested vectors (master did not either).
+	if _, nested := v.SubType.(VectorType); nested {
+		return nil, fmt.Errorf("cannot create Go type for nested vector %v", v)
+	}
+	// goType would dereference the nil SubType; the promoted NativeType method
+	// this replaced returned an error here.
+	if v.SubType == nil {
+		return nil, fmt.Errorf("cannot create Go type for vector with no subtype")
+	}
+	// Fallback to reflection for complex/nested types
+	typ, err := goType(v)
+	if err != nil {
+		return nil, err
+	}
+	return reflect.New(typ).Interface(), nil
 }
 
 func (t CollectionType) NewWithError() (any, error) {
